@@ -20,6 +20,7 @@ import {
   FolderOpen,
   GitBranch,
   Image,
+  Keyboard,
   KeyRound,
   Layers3,
   LockKeyhole,
@@ -69,6 +70,7 @@ import type {
 
 type ActivityView = "explorer" | "search" | "git" | "memory" | "agents";
 type EditorLayoutSnapshot = { openTabs: string[]; selectedFile: string | null };
+type PaletteCommand = { label: string; detail: string; shortcut: string; dismiss?: boolean; run: () => void };
 const CodeEditor = lazy(() => import("./components/CodeEditor"));
 
 function readEditorLayout(projectId: string): EditorLayoutSnapshot {
@@ -202,6 +204,9 @@ function App() {
   const advancingReviewBatchItems = useRef(new Set<string>());
   const resumeReviewBatchesRef = useRef<(projectId: string) => Promise<void>>(async () => undefined);
   const pendingReviewResumeProjects = useRef(new Set<string>());
+  const pendingCancelItemIds = useRef(new Set<string>());
+  const filePathMutationVersion = useRef(0);
+  const filePathMutationInFlight = useRef(0);
   const [respondingPermissionIds, setRespondingPermissionIds] = useState<string[]>([]);
   const [resolvedPermissionIds, setResolvedPermissionIds] = useState<string[]>([]);
   const pendingAgentEvents = useRef(new Map<string, AgentEvent[]>());
@@ -215,6 +220,9 @@ function App() {
   const [error, setError] = useState<string | null>(null);
   const [sidePanelOpen, setSidePanelOpen] = useState(true);
   const [queuePanelOpen, setQueuePanelOpen] = useState(true);
+  const [terminalOpen, setTerminalOpen] = useState(true);
+  const [paletteMode, setPaletteMode] = useState<"files" | "commands" | "help" | null>(null);
+  const [paletteQuery, setPaletteQuery] = useState("");
   const [projectTransitioning, setProjectTransitioning] = useState(false);
   const projectTransitioningRef = useRef(false);
   const [editorLayoutReadyProjectId, setEditorLayoutReadyProjectId] = useState<string | null>(null);
@@ -578,9 +586,10 @@ function App() {
   };
 
   const openFile = async (path: string) => {
-    if (!activeProject || projectTransitioningRef.current || editorLayoutReadyProjectId !== activeProject.id) return;
+    if (!activeProject || projectTransitioningRef.current || filePathMutationInFlight.current > 0 || editorLayoutReadyProjectId !== activeProject.id) return;
     const projectId = activeProject.id;
     const currentProjectGeneration = projectGeneration.current;
+    const currentPathMutationVersion = filePathMutationVersion.current;
     const selectionRequestId = ++fileSelectionRequest.current;
     if (openTabs.includes(path)) {
       setSelectedFile(path);
@@ -592,7 +601,7 @@ function App() {
         projectId,
         relativePath: path,
       });
-      if (currentProjectGeneration !== projectGeneration.current) return;
+      if (currentProjectGeneration !== projectGeneration.current || currentPathMutationVersion !== filePathMutationVersion.current) return;
       setOpenTabs((current) => current.includes(path) ? current : [...current, path]);
       setFileContents((current) => ({ ...current, [path]: content }));
       setSavedFileContents((current) => ({ ...current, [path]: content }));
@@ -629,6 +638,79 @@ function App() {
       fileSelectionRequest.current += 1;
       const nextIndex = Math.min(Math.max(0, currentIndex - 1), nextTabs.length - 1);
       setSelectedFile(nextTabs[nextIndex] ?? null);
+    }
+  };
+
+  const renameProjectPath = async (path: string): Promise<string | null> => {
+    if (!activeProject || projectTransitioningRef.current || filePathMutationInFlight.current > 0) return null;
+    const currentGeneration = projectGeneration.current;
+    const currentName = path.split("/").pop() ?? path;
+    const nextName = window.prompt("Rename file or folder", currentName);
+    if (nextName === null || !nextName.trim() || nextName.trim() === currentName) return null;
+    fileSelectionRequest.current += 1;
+    filePathMutationVersion.current += 1;
+    filePathMutationInFlight.current += 1;
+    try {
+      const updatedPath = await invoke<string>("rename_project_path", {
+        projectId: activeProject.id,
+        relativePath: path,
+        newName: nextName.trim(),
+      });
+      if (currentGeneration !== projectGeneration.current) return null;
+      const rebase = (candidate: string) => candidate === path || candidate.startsWith(path + "/")
+        ? updatedPath + candidate.slice(path.length)
+        : candidate;
+      setOpenTabs((tabs) => tabs.map(rebase));
+      setFileContents((contents) => Object.fromEntries(Object.entries(contents).map(([key, value]) => [rebase(key), value])));
+      setSavedFileContents((contents) => Object.fromEntries(Object.entries(contents).map(([key, value]) => [rebase(key), value])));
+      setSelectedFile((selected) => selected ? rebase(selected) : selected);
+      const tree = await invoke<FileEntry[]>("read_project_tree", { projectId: activeProject.id, maxDepth: 4 });
+      if (currentGeneration === projectGeneration.current) setFileTree(buildFileTree(tree));
+      setNotice("Project item renamed.");
+      setError(null);
+      return updatedPath;
+    } catch (value) {
+      reportError(value);
+      return null;
+    } finally {
+      filePathMutationInFlight.current = Math.max(0, filePathMutationInFlight.current - 1);
+    }
+  };
+
+  const deleteProjectPath = async (path: string): Promise<boolean> => {
+    if (!activeProject || projectTransitioningRef.current || filePathMutationInFlight.current > 0) return false;
+    const name = path.split("/").pop() ?? path;
+    const isWithinDeletedPath = (candidate: string) => candidate === path || candidate.startsWith(path + "/");
+    const unsavedCount = dirtyTabs.filter(isWithinDeletedPath).length;
+    const confirmation = unsavedCount
+      ? "Move “" + name + "” and discard unsaved changes in " + unsavedCount + " open file" + (unsavedCount === 1 ? "" : "s") + " to the Windows Recycle Bin?"
+      : "Move “" + name + "” to the Windows Recycle Bin?";
+    if (!window.confirm(confirmation)) return false;
+    const projectId = activeProject.id;
+    const currentGeneration = projectGeneration.current;
+    fileSelectionRequest.current += 1;
+    filePathMutationVersion.current += 1;
+    filePathMutationInFlight.current += 1;
+    try {
+      await invoke("delete_project_path", { projectId, relativePath: path });
+      if (currentGeneration !== projectGeneration.current) return false;
+      const remainingTabs = openTabs.filter((tab) => !isWithinDeletedPath(tab));
+      setOpenTabs(remainingTabs);
+      setFileContents((contents) => Object.fromEntries(Object.entries(contents).filter(([key]) => !isWithinDeletedPath(key))));
+      setSavedFileContents((contents) => Object.fromEntries(Object.entries(contents).filter(([key]) => !isWithinDeletedPath(key))));
+      setSelectedFile((selected) => selected && isWithinDeletedPath(selected)
+        ? remainingTabs[Math.min(openTabs.indexOf(selected), remainingTabs.length - 1)] ?? null
+        : selected);
+      const tree = await invoke<FileEntry[]>("read_project_tree", { projectId, maxDepth: 4 });
+      if (currentGeneration === projectGeneration.current) setFileTree(buildFileTree(tree));
+      setNotice("Project item moved to the Windows Recycle Bin.");
+      setError(null);
+      return true;
+    } catch (value) {
+      reportError(value);
+      return false;
+    } finally {
+      filePathMutationInFlight.current = Math.max(0, filePathMutationInFlight.current - 1);
     }
   };
 
@@ -798,6 +880,18 @@ function App() {
       const initialStatus = terminalEvent
         ? terminalEvent.kind === "complete" ? "completed" : terminalEvent.kind === "error" ? "error" : terminalEvent.state ?? run.status
         : run.status;
+      if (pendingCancelItemIds.current.delete(item.id) && !terminalEvent) {
+        try {
+          await invoke("cancel_agent_run", { runId: run.runId });
+          setRunSessions((current) => ({ ...current, [item.id]: { run, status: "cancelled", events: pending } }));
+          setQueue((items) => items.map((current) => current.id === item.id ? { ...current, status: "cancelled" } : current));
+          setActiveRunId(null);
+          setNotice("Agent task stopped while it was starting.");
+          return;
+        } catch (value) {
+          reportError(value);
+        }
+      }
       setRunSessions((current) => ({
         ...current,
         [item.id]: { run, status: initialStatus, events: pending },
@@ -824,6 +918,7 @@ function App() {
         void continueReviewBatchRef.current(item.id);
       }
     } catch (value) {
+      pendingCancelItemIds.current.delete(item.id);
       reportError(value);
     } finally {
       setStartingRunItemId(null);
@@ -949,7 +1044,14 @@ function App() {
   };
 
   const cancelAgentRun = async () => {
-    if (!activeRunId) return;
+    if (!activeRunId) {
+      if (startingRunItemId) {
+        pendingCancelItemIds.current.add(startingRunItemId);
+        setNotice("Stop requested. Waiting for the provider to finish starting…");
+        setError(null);
+      }
+      return;
+    }
     try {
       await invoke("cancel_agent_run", { runId: activeRunId });
       setRunSessions((current) => {
@@ -1255,6 +1357,134 @@ function App() {
     void addQueueItem("Implement FigCraft design", handoffPrompt, "implementation", "agent");
   };
 
+  const openPalette = useCallback((mode: "files" | "commands" | "help") => {
+    setPaletteQuery("");
+    setPaletteMode(mode);
+  }, []);
+
+  const paletteCommands: PaletteCommand[] = [
+    { label: "Switch to Hybrid", detail: "Show editor, chat, and prompt queue", shortcut: "Alt+1", run: () => setWorkspace("hybrid") },
+    { label: "Switch to Chat", detail: "Focus on the agent conversation", shortcut: "Alt+2", run: () => setWorkspace("chat") },
+    { label: "Switch to IDE", detail: "Show the traditional editor workspace", shortcut: "Alt+3", run: () => setWorkspace("ide") },
+    { label: "Switch to Design", detail: "Open the FigCraft design workspace", shortcut: "Alt+4", run: () => setWorkspace("design") },
+    { label: "Toggle terminal", detail: "Show or hide the integrated terminal", shortcut: "Ctrl+`", run: () => setTerminalOpen((open) => !open) },
+    { label: "Open project folder", detail: "Choose a local project folder", shortcut: "", run: () => void openProject() },
+    { label: "Show Explorer", detail: "Browse project files", shortcut: "", run: () => { setActivity("explorer"); setSidePanelOpen(true); } },
+    { label: "Show Search", detail: "Search text in the active project", shortcut: "", run: () => { setActivity("search"); setSidePanelOpen(true); } },
+    { label: "Show Git", detail: "Review local changes", shortcut: "", run: () => { setActivity("git"); setSidePanelOpen(true); } },
+    { label: "Show project memory", detail: "Open the active project Markdown memory", shortcut: "", run: () => openMemory("project") },
+    { label: "Show global memory", detail: "Open global Markdown memory", shortcut: "", run: () => openMemory("global") },
+    { label: queuePaused ? "Resume prompt queue" : "Pause prompt queue", detail: "Pause or resume queued work", shortcut: "", run: () => void toggleQueuePause() },
+    { label: "Show keyboard shortcuts", detail: "View the Windows shortcut reference", shortcut: "", dismiss: false, run: () => openPalette("help") },
+  ];
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const key = event.key.toLowerCase();
+      if (event.key === "Escape" && paletteMode) {
+        event.preventDefault();
+        setPaletteMode(null);
+        return;
+      }
+
+      if (event.ctrlKey && event.shiftKey && key === "p") {
+        event.preventDefault();
+        openPalette("commands");
+        return;
+      }
+      if (event.ctrlKey && key === "p") {
+        event.preventDefault();
+        openPalette("files");
+        return;
+      }
+      if (event.ctrlKey && event.code === "Backquote") {
+        event.preventDefault();
+        setTerminalOpen((open) => !open);
+        return;
+      }
+      if (event.altKey && !event.ctrlKey && /^[1-4]$/.test(event.key)) {
+        event.preventDefault();
+        setWorkspace((["hybrid", "chat", "ide", "design"] as WorkspaceMode[])[Number(event.key) - 1]);
+        return;
+      }
+      if (event.ctrlKey && key === "s") {
+        event.preventDefault();
+        void saveFile();
+        return;
+      }
+      if (event.ctrlKey && key === "w" && !target?.closest("input, textarea, select")) {
+        event.preventDefault();
+        if (selectedFile) closeFile(selectedFile);
+        return;
+      }
+      if (event.ctrlKey && event.key === "Tab" && !target?.closest("input, textarea, select")) {
+        event.preventDefault();
+        if (openTabs.length > 1 && selectedFile) {
+          const index = openTabs.indexOf(selectedFile);
+          const direction = event.shiftKey ? -1 : 1;
+          const nextIndex = (index + direction + openTabs.length) % openTabs.length;
+          selectOpenFile(openTabs[nextIndex]);
+        }
+        return;
+      }
+
+      const row = target?.closest<HTMLButtonElement>(".queue-list .queue-item-main") ?? null;
+      if (!row) return;
+      const queueList = row.closest(".queue-list");
+      const rows = Array.from(queueList?.querySelectorAll<HTMLButtonElement>(".queue-item-main") ?? []);
+      const index = rows.indexOf(row);
+      const item = queue.find((candidate) => candidate.id === row.dataset.queueItemId);
+      if (!item) return;
+
+      if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+        event.preventDefault();
+        if (item.status === "queued") void moveQueueItem(item, event.key === "ArrowUp" ? -1 : 1);
+        return;
+      }
+      if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+        event.preventDefault();
+        const next = rows[index + (event.key === "ArrowUp" ? -1 : 1)];
+        if (next?.dataset.queueItemId) {
+          setSelectedQueueItemId(next.dataset.queueItemId);
+          next.focus();
+          next.scrollIntoView({ block: "nearest" });
+        }
+        return;
+      }
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (item.status === "queued") setEditingQueueItem(item);
+        return;
+      }
+      if (event.key === "Delete") {
+        event.preventDefault();
+        if (item.status === "running" || item.id === startingRunItemId) {
+          setNotice("Stop the active task before removing it from the queue.");
+          return;
+        }
+        if (window.confirm("Remove “" + item.title + "” from the prompt queue?")) void deleteQueueItem(item);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [
+    activeRunId,
+    closeFile,
+    openPalette,
+    deleteQueueItem,
+    moveQueueItem,
+    openTabs,
+    paletteMode,
+    queue,
+    queuePaused,
+    saveFile,
+    selectOpenFile,
+    selectedFile,
+    startingRunItemId,
+    toggleQueuePause,
+  ]);
+
   return (
     <div className="relay-app">
       <aside className="activity-rail" aria-label="Workspace navigation">
@@ -1325,6 +1555,8 @@ function App() {
               onOpenProject={openProject}
               onSwitchProject={switchProject}
               onOpenFile={openFile}
+              onRenamePath={renameProjectPath}
+              onDeletePath={deleteProjectPath}
               onProviderChange={setProvider}
               onOpenMemory={openMemory}
               onError={reportError}
@@ -1367,13 +1599,14 @@ function App() {
             <span className="titlebar-location">{activeProject?.name ?? "No project open"}</span>
           </div>
           <div className="workspace-tabs" role="tablist" aria-label="Workspace layout">
-            {(["hybrid", "chat", "ide", "design"] as WorkspaceMode[]).map((mode) => (
+            {(["hybrid", "chat", "ide", "design"] as WorkspaceMode[]).map((mode, index) => (
               <button
                 role="tab"
                 aria-selected={workspace === mode}
                 className={workspace === mode ? "workspace-tab active" : "workspace-tab"}
                 key={mode}
                 onClick={() => setWorkspace(mode)}
+                title={"Switch to " + workspaceLabels[mode] + " · Alt+" + (index + 1)}
               >
                 {mode === "hybrid" && <Layers3 size={14} />}
                 {mode === "chat" && <MessageSquare size={14} />}
@@ -1453,6 +1686,7 @@ function App() {
                   dirtyTabs={dirtyTabs}
                   busy={busy}
                   readOnly={projectTransitioning || editorLayoutLoading}
+                  terminalOpen={terminalOpen}
                   restoring={editorLayoutLoading}
                   restoreError={editorLayoutError}
                   onRetryRestore={() => {
@@ -1466,6 +1700,7 @@ function App() {
                   onSelectFile={selectOpenFile}
                   onContentChange={updateFileContent}
                   onSave={saveFile}
+                  onToggleTerminal={() => setTerminalOpen((open) => !open)}
                 />
               </div>
             )}
@@ -1529,6 +1764,7 @@ function App() {
             {dirtyTabs.length > 0 && <span className="unsaved-status"><CircleDot size={11} /> Unsaved changes in {dirtyTabs.length} file{dirtyTabs.length === 1 ? "" : "s"}</span>}
           </div>
           <div className="status-right">
+            <button className="shortcut-help-button" onClick={() => openPalette("help")} title="Keyboard shortcuts"><Keyboard size={12} /> Shortcuts</button>
             <span className={providerReady ? "status-connection ready" : "status-connection"}>
               <span className="status-led" />
               {providerLabels[provider] + " · " + providerStateLabel(providers.find((item) => item.id === provider))}
@@ -1555,6 +1791,23 @@ function App() {
         />
       )}
 
+      {paletteMode && (
+        <CommandPalette
+          mode={paletteMode}
+          query={paletteQuery}
+          commands={paletteCommands}
+          files={flattenFiles(fileTree).filter((entry) => entry.kind === "file")}
+          onQueryChange={setPaletteQuery}
+          onClose={() => setPaletteMode(null)}
+          onOpenFile={(path) => {
+            if (workspace === "chat" || workspace === "design") setWorkspace("hybrid");
+            setActivity("explorer");
+            setSidePanelOpen(true);
+            void openFile(path);
+          }}
+        />
+      )}
+
       {approvalItem && (
         <ApprovalDialog
           item={approvalItem}
@@ -1571,6 +1824,168 @@ function App() {
           onClose={() => setEditingQueueItem(null)}
         />
       )}
+    </div>
+  );
+}
+
+function CommandPalette({
+  mode,
+  query,
+  commands,
+  files,
+  onQueryChange,
+  onClose,
+  onOpenFile,
+}: {
+  mode: "files" | "commands" | "help";
+  query: string;
+  commands: PaletteCommand[];
+  files: FileEntry[];
+  onQueryChange: (query: string) => void;
+  onClose: () => void;
+  onOpenFile: (path: string) => void;
+}) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const queryText = query.trim().toLowerCase();
+  const filteredFiles = useMemo(
+    () => files.filter((file) => (file.name + " " + file.path).toLowerCase().includes(queryText)),
+    [files, queryText],
+  );
+  const filteredCommands = useMemo(
+    () => commands.filter((command) => (command.label + " " + command.detail).toLowerCase().includes(queryText)),
+    [commands, queryText],
+  );
+  const shortcuts = [
+    { keys: "Ctrl+P", label: "Quick open a project file" },
+    { keys: "Ctrl+Shift+P", label: "Open the command palette" },
+    { keys: "Alt+1", label: "Switch to Hybrid workspace" },
+    { keys: "Alt+2", label: "Switch to Chat workspace" },
+    { keys: "Alt+3", label: "Switch to IDE workspace" },
+    { keys: "Alt+4", label: "Switch to Design workspace" },
+    { keys: "Ctrl+`", label: "Toggle the integrated terminal" },
+    { keys: "Ctrl+S", label: "Save the active file" },
+    { keys: "Ctrl+W", label: "Close the active editor tab" },
+    { keys: "Ctrl+Tab", label: "Select the next editor tab" },
+    { keys: "Up / Down", label: "Move through the file tree or focused queue" },
+    { keys: "Left / Right", label: "Collapse or expand a file-tree folder" },
+    { keys: "F2", label: "Rename the selected project item" },
+    { keys: "Delete", label: "Move the selected project item to Recycle Bin" },
+    { keys: "Alt+Up / Down", label: "Reorder a focused queued prompt" },
+    { keys: "Enter", label: "Open a file, edit a queued prompt, or send chat" },
+    { keys: "Shift+Enter", label: "Insert a new line in chat" },
+    { keys: "Esc", label: "Stop a running chat task" },
+  ];
+  const filteredShortcuts = useMemo(
+    () => shortcuts.filter((item) => (item.keys + " " + item.label).toLowerCase().includes(queryText)),
+    [queryText],
+  );
+  const resultCount = mode === "files" ? filteredFiles.length : mode === "commands" ? filteredCommands.length : filteredShortcuts.length;
+
+  useEffect(() => {
+    inputRef.current?.focus();
+    setActiveIndex(0);
+  }, [mode]);
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [query]);
+
+  const choose = (index: number) => {
+    if (mode === "files") {
+      const file = filteredFiles[index];
+      if (file) {
+        onOpenFile(file.path);
+        onClose();
+      }
+      return;
+    }
+    if (mode === "commands") {
+      const command = filteredCommands[index];
+      if (command) {
+        command.run();
+        if (command.dismiss !== false) onClose();
+      }
+    }
+  };
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    } else if (event.key === "ArrowDown" && resultCount > 0) {
+      event.preventDefault();
+      setActiveIndex((index) => Math.min(index + 1, resultCount - 1));
+    } else if (event.key === "ArrowUp" && resultCount > 0) {
+      event.preventDefault();
+      setActiveIndex((index) => Math.max(index - 1, 0));
+    } else if (event.key === "Enter" && mode !== "help") {
+      event.preventDefault();
+      choose(activeIndex);
+    }
+  };
+
+  return (
+    <div
+      className="palette-backdrop"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <section className="command-palette" role="dialog" aria-modal="true" aria-label={mode === "files" ? "Quick open file" : mode === "commands" ? "Command palette" : "Keyboard shortcuts"}>
+        <div className="palette-search">
+          {mode === "files" ? <Search size={16} /> : mode === "commands" ? <Command size={16} /> : <Keyboard size={16} />}
+          <input
+            ref={inputRef}
+            value={query}
+            onChange={(event) => onQueryChange(event.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder={mode === "files" ? "Type a file name or path…" : mode === "commands" ? "Type a command…" : "Filter keyboard shortcuts…"}
+            aria-label="Filter palette results"
+          />
+          <kbd>Esc</kbd>
+        </div>
+        <div className="palette-results">
+          {mode === "files" && (filteredFiles.length ? filteredFiles.map((file, index) => (
+            <button
+              type="button"
+              key={file.path}
+              className={index === activeIndex ? "palette-result active" : "palette-result"}
+              onMouseEnter={() => setActiveIndex(index)}
+              onClick={() => choose(index)}
+            >
+              <FileCode2 size={14} />
+              <span className="palette-result-copy"><strong>{file.name}</strong><small>{file.path}</small></span>
+              <kbd>Enter</kbd>
+            </button>
+          )) : <div className="palette-empty">No project files match this search.</div>)}
+          {mode === "commands" && (filteredCommands.length ? filteredCommands.map((command, index) => (
+            <button
+              type="button"
+              key={command.label}
+              className={index === activeIndex ? "palette-result active" : "palette-result"}
+              onMouseEnter={() => setActiveIndex(index)}
+              onClick={() => choose(index)}
+            >
+              <Command size={14} />
+              <span className="palette-result-copy"><strong>{command.label}</strong><small>{command.detail}</small></span>
+              {command.shortcut && <kbd>{command.shortcut}</kbd>}
+            </button>
+          )) : <div className="palette-empty">No commands match this search.</div>)}
+          {mode === "help" && (filteredShortcuts.length ? filteredShortcuts.map((item, index) => (
+            <div className="palette-shortcut-row" key={item.keys + item.label}>
+              <span>{item.label}</span><kbd>{item.keys}</kbd>
+            </div>
+          )) : <div className="palette-empty">No shortcuts match this search.</div>)}
+        </div>
+        <div className="palette-footer">
+          <span><kbd>↑</kbd><kbd>↓</kbd> navigate</span>
+          {mode !== "help" && <span><kbd>Enter</kbd> select</span>}
+          <button type="button" onClick={onClose}>Close</button>
+        </div>
+      </section>
     </div>
   );
 }
@@ -1608,6 +2023,8 @@ function ExplorerPanel({
   onOpenProject,
   onSwitchProject,
   onOpenFile,
+  onRenamePath,
+  onDeletePath,
   onProviderChange,
   onOpenMemory,
   onError,
@@ -1621,6 +2038,8 @@ function ExplorerPanel({
   onOpenProject: () => void;
   onSwitchProject: (id: string) => void;
   onOpenFile: (path: string) => void;
+  onRenamePath: (path: string) => Promise<string | null>;
+  onDeletePath: (path: string) => Promise<boolean>;
   onProviderChange: (provider: ProviderId) => void;
   onOpenMemory: (scope: "global" | "project") => void;
   onError: (error: unknown) => void;
@@ -1628,6 +2047,8 @@ function ExplorerPanel({
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [searchValue, setSearchValue] = useState("");
+  const [focusedPath, setFocusedPath] = useState<string | null>(null);
+  const fileTreeRef = useRef<HTMLDivElement | null>(null);
   const activeProvider = providers.find((item) => item.id === provider);
 
   useEffect(() => {
@@ -1638,6 +2059,80 @@ function ExplorerPanel({
     if (!searchValue.trim()) return fileTree;
     return filterTree(fileTree, searchValue.trim().toLowerCase());
   }, [fileTree, searchValue]);
+
+  useEffect(() => {
+    const visibleRows = Array.from(fileTreeRef.current?.querySelectorAll<HTMLButtonElement>("[data-tree-path]") ?? []);
+    const visiblePaths = new Set(visibleRows.map((row) => row.dataset.treePath).filter((path): path is string => !!path));
+    if (focusedPath && visiblePaths.has(focusedPath)) return;
+    const fallbackPath = visibleRows[0]?.dataset.treePath ?? null;
+    if (fallbackPath !== focusedPath) setFocusedPath(fallbackPath);
+  }, [expanded, filteredFiles, focusedPath]);
+
+  const focusTreePath = (path: string | undefined) => {
+    if (!path) return;
+    setFocusedPath(path);
+    fileTreeRef.current?.querySelector<HTMLButtonElement>("[data-tree-path=\"" + CSS.escape(path) + "\"]")?.focus();
+  };
+
+  const onTreeKeyDown = async (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const activeRow = (event.target as Element).closest<HTMLButtonElement>("[data-tree-path]");
+    const path = activeRow?.dataset.treePath;
+    if (!path) return;
+    const rows = Array.from(fileTreeRef.current?.querySelectorAll<HTMLButtonElement>("[data-tree-path]") ?? []);
+    const index = rows.findIndex((row) => row.dataset.treePath === path);
+    const entry = flattenFiles(filteredFiles).find((item) => item.path === path);
+    const isExpanded = expanded[path] ?? !path.includes("/");
+    const children = entry?.children ?? [];
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      focusTreePath(rows[index + (event.key === "ArrowDown" ? 1 : -1)]?.dataset.treePath);
+    } else if (event.key === "ArrowRight" && entry?.kind === "directory") {
+      event.preventDefault();
+      if (children.length && !isExpanded) setExpanded((current) => ({ ...current, [path]: true }));
+      else if (children.length) focusTreePath(rows[index + 1]?.dataset.treePath);
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      if (entry?.kind === "directory" && isExpanded && children.length) {
+        setExpanded((current) => ({ ...current, [path]: false }));
+      } else {
+        focusTreePath(rows[index]?.dataset.parentPath);
+      }
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      if (entry?.kind === "directory") setExpanded((current) => ({ ...current, [path]: !isExpanded }));
+      else onOpenFile(path);
+    } else if (event.key === "F2") {
+      event.preventDefault();
+      const renamed = await onRenamePath(path);
+      if (renamed) {
+        setExpanded((current) => {
+          const next: Record<string, boolean> = {};
+          for (const [entryPath, isOpen] of Object.entries(current)) {
+            const rebased = entryPath === path || entryPath.startsWith(path + "/")
+              ? renamed + entryPath.slice(path.length)
+              : entryPath;
+            next[rebased] = isOpen;
+          }
+          return next;
+        });
+        setFocusedPath(renamed);
+        window.requestAnimationFrame(() => focusTreePath(renamed));
+      }
+    } else if (event.key === "Delete") {
+      event.preventDefault();
+      const remainingRows = [
+        ...rows.slice(index + 1),
+        ...rows.slice(0, index).reverse(),
+      ];
+      const nextPath = remainingRows
+        .map((row) => row.dataset.treePath)
+        .find((candidate) => candidate && !candidate.startsWith(path + "/"));
+      if (await onDeletePath(path)) {
+        setFocusedPath(nextPath ?? null);
+        if (nextPath) window.requestAnimationFrame(() => focusTreePath(nextPath));
+      }
+    }
+  };
 
   const revealProject = async (id: string) => {
     try {
@@ -1692,17 +2187,20 @@ function ExplorerPanel({
       <label className="file-filter">
         <Search size={13} />
         <input value={searchValue} onChange={(event) => setSearchValue(event.target.value)} placeholder="Filter files" />
-        <kbd>⌘P</kbd>
+        <kbd>Ctrl+P</kbd>
       </label>
       {activeProject ? (
-        <div className="file-tree">
+        <div className="file-tree" ref={fileTreeRef} role="tree" aria-label="Project files" onKeyDown={(event) => void onTreeKeyDown(event)}>
           {filteredFiles.length ? (
             <FileTreeNodes
               entries={filteredFiles}
               level={0}
               expanded={expanded}
               selectedFile={selectedFile}
+              focusedPath={focusedPath}
+              initialFocusablePath={flattenFiles(filteredFiles)[0]?.path ?? null}
               onToggle={(path) => setExpanded((current) => ({ ...current, [path]: !current[path] }))}
+              onFocusPath={setFocusedPath}
               onOpenFile={onOpenFile}
             />
           ) : (
@@ -1756,14 +2254,20 @@ function FileTreeNodes({
   level,
   expanded,
   selectedFile,
+  focusedPath,
+  initialFocusablePath,
   onToggle,
+  onFocusPath,
   onOpenFile,
 }: {
   entries: FileEntry[];
   level: number;
   expanded: Record<string, boolean>;
   selectedFile: string | null;
+  focusedPath: string | null;
+  initialFocusablePath: string | null;
   onToggle: (path: string) => void;
+  onFocusPath: (path: string) => void;
   onOpenFile: (path: string) => void;
 }) {
   return (
@@ -1774,16 +2278,23 @@ function FileTreeNodes({
         return (
           <div className="file-tree-node" key={entry.path}>
             <button
+              role="treeitem"
+              data-tree-path={entry.path}
+              data-parent-path={entry.path.includes("/") ? entry.path.slice(0, entry.path.lastIndexOf("/")) : undefined}
               className={
                 "tree-row " +
                 (entry.kind === "directory" ? "directory" : "file") +
                 (selectedFile === entry.path ? " selected" : "")
               }
+              aria-selected={selectedFile === entry.path || focusedPath === entry.path}
+              aria-expanded={entry.kind === "directory" ? isExpanded : undefined}
+              tabIndex={focusedPath === entry.path || (!focusedPath && initialFocusablePath === entry.path) ? 0 : -1}
               style={{ paddingLeft: 8 + level * 12 }}
+              onFocus={() => onFocusPath(entry.path)}
               onClick={() =>
                 entry.kind === "directory" ? onToggle(entry.path) : onOpenFile(entry.path)
               }
-              title={entry.path}
+              title={entry.path + " · Enter open · F2 rename · Delete Recycle Bin"}
             >
               {entry.kind === "directory" ? (
                 <>
@@ -1804,7 +2315,10 @@ function FileTreeNodes({
                 level={level + 1}
                 expanded={expanded}
                 selectedFile={selectedFile}
+                focusedPath={focusedPath}
+                initialFocusablePath={initialFocusablePath}
                 onToggle={onToggle}
+                onFocusPath={onFocusPath}
                 onOpenFile={onOpenFile}
               />
             )}
@@ -2044,6 +2558,7 @@ function EditorPane({
   dirtyTabs,
   busy,
   readOnly,
+  terminalOpen,
   restoring,
   restoreError,
   onRetryRestore,
@@ -2053,6 +2568,7 @@ function EditorPane({
   onSelectFile,
   onContentChange,
   onSave,
+  onToggleTerminal,
 }: {
   project: Project;
   selectedFile: string | null;
@@ -2062,6 +2578,7 @@ function EditorPane({
   dirtyTabs: string[];
   busy: boolean;
   readOnly: boolean;
+  terminalOpen: boolean;
   restoring: boolean;
   restoreError: string | null;
   onRetryRestore: () => void;
@@ -2071,9 +2588,10 @@ function EditorPane({
   onSelectFile: (path: string) => void;
   onContentChange: (content: string) => void;
   onSave: () => void;
+  onToggleTerminal: () => void;
 }) {
   return (
-    <section className="editor-pane">
+    <section className={terminalOpen ? "editor-pane" : "editor-pane terminal-collapsed"}>
       <div className="pane-tabbar">
         <div className="pane-tabs">
           {openTabs.length === 0 ? (
@@ -2085,7 +2603,7 @@ function EditorPane({
                 <span>{path.split("/").pop()}</span>
                 {dirtyTabs.includes(path) && <span className="dirty-dot" title="Unsaved changes" />}
               </button>
-              <button className="tab-close" aria-label={`Close ${path}`} onClick={() => onCloseFile(path)}>
+              <button className="tab-close" aria-label={`Close ${path}`} title="Close tab · Ctrl+W" onClick={() => onCloseFile(path)}>
                 <X size={12} />
               </button>
             </div>
@@ -2094,7 +2612,7 @@ function EditorPane({
         <div className="pane-tabbar-actions">
           {selectedFile && <span className="editor-breadcrumb">{project.name} / {selectedFile}</span>}
           {selectedFile && (
-            <button className="save-button" onClick={onSave} disabled={!dirty || busy}>
+            <button className="save-button" onClick={onSave} disabled={!dirty || busy} title="Save current file · Ctrl+S">
               <SquarePen size={13} />
               Save
             </button>
@@ -2126,13 +2644,13 @@ function EditorPane({
           </Suspense>
         </div>
       )}
-      <div className="editor-bottom">
+      <div className={terminalOpen ? "editor-bottom" : "editor-bottom collapsed"}>
         <div className="editor-bottom-bar">
-          <button className="active"><TerminalSquare size={13} /> Terminal</button>
+          <button className={terminalOpen ? "active" : ""} onClick={onToggleTerminal} title="Toggle terminal · Ctrl+`"><TerminalSquare size={13} /> Terminal</button>
           <button disabled title="Problems panel will be added with language server support">Problems</button>
           <div className="strip-spacer" />
           <span className="terminal-project-path">{displayProjectPath(project.path)}</span>
-          <button className="bottom-close" aria-label="Terminal panel"><ChevronDown size={13} /></button>
+          <button className="bottom-close" aria-label={terminalOpen ? "Hide terminal panel" : "Show terminal panel"} title={terminalOpen ? "Hide terminal · Ctrl+`" : "Show terminal · Ctrl+`"} onClick={onToggleTerminal}><ChevronDown size={13} /></button>
         </div>
         <TerminalPanel projectId={project.id} projectName={project.name} />
       </div>
@@ -2349,7 +2867,12 @@ function ChatWorkspace({
             value={prompt}
             onChange={(event) => onPromptChange(event.target.value)}
             onKeyDown={(event) => {
-              if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+              if (event.key === "Escape" && (activeRunId || startingRunItemId)) {
+                event.preventDefault();
+                onCancelRun();
+                return;
+              }
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault();
                 agentMode === "agent" ? onStack() : onSendNow();
               }
@@ -2365,7 +2888,7 @@ function ChatWorkspace({
             disabled={busy}
           />
           <div className="composer-footer">
-            <div className="composer-hint"><Command size={12} /> Enter for a new line · ⌘/Ctrl + Enter to {agentMode === "agent" ? "stack" : "send"}</div>
+            <div className="composer-hint"><Keyboard size={12} /> Enter to {agentMode === "agent" ? "stack" : "send"} · Shift+Enter for a new line · Esc stops a run</div>
             <div className="composer-actions">
               {agentMode !== "agent" && (
                 <button className="secondary-button" onClick={onStack} disabled={busy || !prompt.trim()} title="Add this read-only prompt to the queue">
@@ -2628,7 +3151,14 @@ function QueuePanel({
                 item.status
               }
             >
-              <button className="queue-item-main" onClick={() => onSelect(item.id)}>
+              <button
+                className="queue-item-main"
+                title="Up/Down select · Alt+Up/Down reorder · Enter edit · Delete remove"
+                data-queue-item-id={item.id}
+                aria-selected={selectedItem?.id === item.id}
+                tabIndex={selectedItem?.id === item.id || (!selectedItem && index === 0) ? 0 : -1}
+                onClick={() => onSelect(item.id)}
+              >
                 <div className={"queue-item-index " + item.kind}>
                 {item.status === "approved" || item.status === "ready" || item.status === "done" ? <Check size={13} /> : index + 1}
                 </div>

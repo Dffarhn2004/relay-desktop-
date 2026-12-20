@@ -527,6 +527,31 @@ kbd { padding: 1px 4px; border: 1px solid #424242; border-radius: 3px; color: #8
 .queue-edit-body textarea { min-height: 130px; resize: vertical; font: 8px/1.5 var(--font-mono); }
 .queue-edit-body input:focus, .queue-edit-body textarea:focus { border-color: var(--accent); }
 
+.shortcut-help-button { display: inline-flex; align-items: center; gap: 5px; min-height: 22px; padding: 0 6px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: #a7a7a7; font: 8px Inter, "Segoe UI", Arial, sans-serif; cursor: pointer; }
+.shortcut-help-button:hover, .shortcut-help-button:focus-visible { border-color: #454545; color: #e0e0e0; outline: none; }
+.tree-row:focus-visible, .queue-item-main:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; background: #2a2d2e; }
+.palette-backdrop { position: fixed; z-index: 1000; inset: 0; display: flex; justify-content: center; align-items: flex-start; padding: 12vh 16px 24px; background: rgba(0, 0, 0, .58); }
+.command-palette { width: min(620px, 94vw); max-height: min(620px, 76vh); overflow: hidden; border: 1px solid #4b4b4b; border-radius: 8px; background: #252526; box-shadow: 0 18px 58px rgba(0, 0, 0, .5); color: #d4d4d4; }
+.palette-search { display: flex; align-items: center; gap: 10px; padding: 11px 13px; border-bottom: 1px solid #3c3c3c; color: #9da1a5; }
+.palette-search input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: #e7e7e7; font: 13px Inter, "Segoe UI", Arial, sans-serif; }
+.palette-search input::placeholder { color: #858585; }
+.palette-results { max-height: min(510px, 62vh); overflow: auto; padding: 5px; }
+.palette-result { display: flex; width: 100%; align-items: center; gap: 10px; padding: 8px 9px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: #c8c8c8; text-align: left; font: 11px Inter, "Segoe UI", Arial, sans-serif; cursor: pointer; }
+.palette-result:hover, .palette-result.active { border-color: #3d3d3d; background: #303031; color: #fff; }
+.palette-result > svg { flex: none; color: #8ab4f8; }
+.palette-result-copy { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 3px; }
+.palette-result-copy strong { overflow: hidden; color: #ddd; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.palette-result-copy small { overflow: hidden; color: #8c8c8c; font: 9px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.command-palette kbd { padding: 2px 5px; border: 1px solid #494949; border-radius: 3px; background: #2d2d2d; color: #a9a9a9; font: 9px var(--font-mono); white-space: nowrap; }
+.palette-shortcut-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 7px 9px; border-radius: 4px; color: #c8c8c8; font-size: 10px; }
+.palette-shortcut-row:nth-child(odd) { background: #2a2a2a; }
+.palette-empty { padding: 22px 12px; color: #8d8d8d; text-align: center; font-size: 10px; }
+.palette-footer { display: flex; align-items: center; gap: 14px; padding: 8px 11px; border-top: 1px solid #3c3c3c; color: #929292; font-size: 8px; }
+.palette-footer span { display: inline-flex; align-items: center; gap: 4px; }
+.palette-footer kbd { padding: 1px 4px; }
+.palette-footer button { margin-left: auto; padding: 3px 7px; border: 1px solid #454545; border-radius: 3px; background: transparent; color: #bbb; font: 9px Inter, "Segoe UI", Arial, sans-serif; cursor: pointer; }
+.palette-footer button:hover { background: #333; color: #fff; }
+
 @media (max-width: 1260px) {
   .relay-app { grid-template-columns: 46px 222px minmax(0, 1fr); }
   .workbench.hybrid-layout { grid-template-columns: minmax(220px, .9fr) minmax(250px, 1.1fr) minmax(225px, 260px); }

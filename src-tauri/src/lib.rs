@@ -43,6 +43,8 @@ pub fn run() {
             projects::remove_project,
             projects::read_project_tree,
             projects::read_project_file,
+            projects::rename_project_path,
+            projects::delete_project_path,
             projects::write_project_file,
             projects::search_project,
             projects::git_status,

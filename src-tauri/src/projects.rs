@@ -223,6 +223,175 @@ fn collect_tree(
     Ok(())
 }
 
+fn validate_project_item_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.trim() != name || name == "." || name == ".." {
+        return Err("Enter a valid file or folder name".into());
+    }
+    if name.chars().count() > 255
+        || name.chars().any(|character| {
+            matches!(
+                character,
+                '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*' | '\0'
+            )
+        })
+        || name.ends_with('.')
+        || name.ends_with(' ')
+    {
+        return Err("The name contains a character or ending Windows does not allow".into());
+    }
+    Ok(())
+}
+
+fn resolve_mutable_project_path(
+    project: &Project,
+    relative_path: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let relative = Path::new(relative_path);
+    reject_sensitive_project_file(relative)?;
+    if should_hide_relative_path(relative) {
+        return Err("Hidden or protected project items cannot be renamed or deleted".into());
+    }
+    let root = verify_registered_root(Path::new(&project.path))?;
+    let target = resolve_project_path(&root, relative_path, false)?;
+    if is_link_or_reparse_point(&target)? {
+        return Err("This action does not follow symbolic links or reparse points".into());
+    }
+    let metadata = fs::symlink_metadata(&target)
+        .map_err(|error| format!("Could not inspect the project item: {error}"))?;
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err("Only regular files and folders can be changed from the project tree".into());
+    }
+    let canonical_target = fs::canonicalize(&target)
+        .map_err(|error| format!("Could not resolve the project item: {error}"))?;
+    if !canonical_target.starts_with(&root) || canonical_target == root {
+        return Err("The project root cannot be changed from the file tree".into());
+    }
+    Ok((root, canonical_target))
+}
+
+fn project_relative_text(root: &Path, path: &Path) -> Result<String, String> {
+    path.strip_prefix(root)
+        .map_err(|_| "The project item is outside the active project".to_string())
+        .map(|relative| {
+            relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+}
+
+#[tauri::command]
+pub fn rename_project_path(
+    project_id: String,
+    relative_path: String,
+    new_name: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    validate_project_item_name(&new_name)?;
+    let project = project_by_id(&state, &project_id)?;
+    let (root, source) = resolve_mutable_project_path(&project, &relative_path)?;
+    let parent = source
+        .parent()
+        .ok_or_else(|| "The project root cannot be renamed from the file tree".to_string())?;
+    let target = parent.join(&new_name);
+    let parent_relative = project_relative_text(&root, parent)?;
+    let target_relative = if parent_relative.is_empty() {
+        new_name.clone()
+    } else {
+        format!("{parent_relative}/{new_name}")
+    };
+    reject_sensitive_project_file(Path::new(&target_relative))?;
+    if should_hide_relative_path(Path::new(&target_relative)) {
+        return Err("A project item cannot be renamed to a hidden or protected name".into());
+    }
+
+    let latest_root = verify_registered_root(Path::new(&project.path))?;
+    let latest_source = resolve_project_path(&latest_root, &relative_path, false)?;
+    if latest_root != root || latest_source != source || is_link_or_reparse_point(&latest_source)? {
+        return Err("The project item changed while it was being renamed. Refresh the project and try again.".into());
+    }
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err("A file or folder with that name already exists".into());
+    }
+    let latest_target = resolve_project_path(&latest_root, &target_relative, true)?;
+    if fs::symlink_metadata(&latest_target).is_ok() {
+        return Err("A file or folder with that name already exists".into());
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+        let source_wide: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+        let target_wide: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let moved = unsafe { MoveFileW(source_wide.as_ptr(), target_wide.as_ptr()) };
+        if moved == 0 {
+            return Err(format!(
+                "Windows could not rename the project item: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        return Err("Project-tree rename is currently supported on Windows only".into());
+    }
+
+    Ok(target_relative)
+}
+
+#[tauri::command]
+pub fn delete_project_path(
+    project_id: String,
+    relative_path: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let project = project_by_id(&state, &project_id)?;
+    let (root, target) = resolve_mutable_project_path(&project, &relative_path)?;
+    let latest_root = verify_registered_root(Path::new(&project.path))?;
+    let latest_target = resolve_project_path(&latest_root, &relative_path, false)?;
+    if latest_root != root || latest_target != target || is_link_or_reparse_point(&latest_target)? {
+        return Err("The project item changed while it was being deleted. Refresh the project and try again.".into());
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::{
+            SHFileOperationW, SHFILEOPSTRUCTW, FO_DELETE, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING,
+        };
+
+        // SHFileOperationW expects a double-NUL-terminated path list. ALLOWUNDO
+        // sends the item to the Recycle Bin; WANTNUKEWARNING surfaces Windows'
+        // warning if recycling is unavailable instead of silently hiding that fallback.
+        let mut source_wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+        source_wide.extend([0, 0]);
+        let mut operation: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+        operation.wFunc = FO_DELETE;
+        operation.pFrom = source_wide.as_ptr();
+        operation.fFlags = FOF_ALLOWUNDO | FOF_WANTNUKEWARNING;
+        let result = unsafe { SHFileOperationW(&mut operation) };
+        if result != 0 {
+            return Err(format!(
+                "Windows could not move the project item to the Recycle Bin (code {result})"
+            ));
+        }
+        if operation.fAnyOperationsAborted != 0 {
+            return Err("Moving the project item to the Recycle Bin was cancelled".into());
+        }
+        if fs::symlink_metadata(&target).is_ok() {
+            return Err("Windows did not remove the project item".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Project-tree deletion is currently supported on Windows only".into())
+    }
+}
+
 #[tauri::command]
 pub fn read_project_file(
     project_id: String,
@@ -1094,6 +1263,15 @@ pub(crate) fn project_for_memory(state: &AppState, project_id: &str) -> Result<P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_item_name_validation_rejects_paths_and_unsafe_names() {
+        assert!(validate_project_item_name("renamed.rs").is_ok());
+        assert!(validate_project_item_name("../outside").is_err());
+        assert!(validate_project_item_name("src\\main.rs").is_err());
+        assert!(validate_project_item_name("bad:name").is_err());
+        assert!(validate_project_item_name("trailing.").is_err());
+    }
 
     #[test]
     fn project_tree_hides_root_git_and_sensitive_files() {

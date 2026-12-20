@@ -1,7 +1,16 @@
 import { useEffect, useState } from "react";
+import { copyLineDown, copyLineUp, moveLineDown, moveLineUp } from "@codemirror/commands";
 import type { Extension } from "@codemirror/state";
+import { keymap } from "@codemirror/view";
 import CodeMirror from "@uiw/react-codemirror";
 import { oneDark } from "@codemirror/theme-one-dark";
+
+const movementKeymap = keymap.of([
+  { key: "Alt-ArrowUp", run: moveLineUp },
+  { key: "Alt-ArrowDown", run: moveLineDown },
+  { key: "Shift-Alt-ArrowUp", run: copyLineUp },
+  { key: "Shift-Alt-ArrowDown", run: copyLineDown },
+]);
 
 async function languageForFile(path: string): Promise<Extension[]> {
   const ext = path.split(".").pop()?.toLowerCase();
@@ -50,7 +59,7 @@ export default function CodeEditor({
       value={value}
       height="100%"
       theme={oneDark}
-      extensions={extensions}
+      extensions={[movementKeymap, ...extensions]}
       onChange={onChange}
       readOnly={readOnly}
       editable={!readOnly}
