@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -12,6 +12,25 @@ use uuid::Uuid;
 use crate::projects::project_for_memory;
 use crate::security::verify_registered_root;
 use crate::state::AppState;
+
+#[cfg(windows)]
+fn shell_working_directory(path: &Path) -> PathBuf {
+    let Some(value) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = value.strip_prefix("\\\\?\\UNC\\") {
+        PathBuf::from(format!("\\\\{rest}"))
+    } else if let Some(rest) = value.strip_prefix("\\\\?\\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_working_directory(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
 
 type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
 type SharedMaster = Arc<Mutex<Box<dyn MasterPty + Send>>>;
@@ -87,7 +106,7 @@ pub fn start_terminal(
     // This shell is chosen by the local platform and user environment. The UI
     // supplies only the project ID and terminal size, never an executable.
     let mut command = CommandBuilder::new_default_prog();
-    command.cwd(root);
+    command.cwd(shell_working_directory(&root));
     command.env("TERM", "xterm-256color");
     let child = pair
         .slave

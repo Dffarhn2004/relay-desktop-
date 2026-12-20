@@ -198,10 +198,6 @@ fn command_for_figcraft(executable: &Path, roots: &ScopedRoots) -> Command {
         .arg(&roots.read_root)
         .arg("--automation-write-root")
         .arg(&roots.write_root)
-        // Preserve FigCraft's open-window routing where available, but do not
-        // launch a new desktop app as a side effect of a Relay operation.
-        .arg("--when-closed")
-        .arg("headless")
         .current_dir(&roots.project_root)
         .kill_on_drop(true);
 

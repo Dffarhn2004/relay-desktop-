@@ -313,6 +313,7 @@ pub fn write_project_file(
                 "The file changed on disk after it was opened, so the save was stopped. Your editor changes are still here; copy them, then close and reopen the tab to load the newer file.".into(),
             );
         }
+        drop(current_file);
         let latest_root = verify_registered_root(Path::new(&project.path))?;
         let latest_target = resolve_project_path(&latest_root, &relative_path, false)?;
         if latest_target != target || is_link_or_reparse_point(&latest_target)? {
