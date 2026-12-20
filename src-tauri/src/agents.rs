@@ -469,7 +469,7 @@ async fn handle_session_message(
     message: SessionMessage,
 ) -> Result<Option<String>, String> {
     match message {
-        SessionMessage::SessionMessage(dispatch) => {
+        SessionMessage::Message(dispatch) => {
             let app = app.clone();
             let run_id = run_id.to_string();
             let item_id = item_id.to_string();
@@ -542,7 +542,10 @@ async fn handle_session_message(
                 .map_err(|_| "Relay could not process a provider update".to_string())?;
             Ok(None)
         }
-        SessionMessage::StopReason(stop_reason) => Ok(Some(format!("{:?}", stop_reason))),
+        SessionMessage::PromptResponse(response) => {
+            let response = response.map_err(|_| "Provider prompt failed".to_string())?;
+            Ok(Some(format!("{:?}", response.stop_reason)))
+        }
         _ => Ok(None),
     }
 }
@@ -637,7 +640,7 @@ async fn execute_provider_run(
                     ));
                 }
             };
-            let mut session = setup;
+            let mut session = setup.session;
             let session_id = session.session_id().to_string();
             if *cancel.borrow() {
                 return Ok(("Cancelled".to_string(), true));
