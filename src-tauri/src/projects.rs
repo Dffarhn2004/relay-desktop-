@@ -301,8 +301,7 @@ pub fn write_project_file(
         let mut current_file = fs::File::open(&current_target)
             .map_err(|error| format!("Could not verify the current file before saving: {error}"))?;
         let mut current_content = Vec::new();
-        let read_count = current_file
-            .by_ref()
+        let read_count = std::io::Read::by_ref(&mut current_file)
             .take(MAX_TEXT_FILE_BYTES + 1)
             .read_to_end(&mut current_content)
             .map_err(|error| format!("Could not verify the current file before saving: {error}"))?;
@@ -440,8 +439,7 @@ fn search_tree(
             continue;
         };
         let mut bytes = Vec::new();
-        let Ok(read_count) = file
-            .by_ref()
+        let Ok(read_count) = std::io::Read::by_ref(&mut file)
             .take(MAX_TEXT_FILE_BYTES + 1)
             .read_to_end(&mut bytes)
         else {
@@ -570,8 +568,7 @@ pub fn git_diff(
         .take()
         .ok_or_else(|| "Could not read Git diff output".to_string())?;
     let mut output = Vec::new();
-    let read_count = stdout
-        .by_ref()
+    let read_count = std::io::Read::by_ref(&mut stdout)
         .take((MAX_DIFF_BYTES + 1) as u64)
         .read_to_end(&mut output)
         .map_err(|error| format!("Could not read Git diff: {error}"))?;
@@ -636,8 +633,7 @@ fn bounded_git_diff_part(
         .take()
         .ok_or_else(|| "Could not read Git diff for an agent review".to_string())?;
     let mut output = Vec::new();
-    let read_count = stdout
-        .by_ref()
+    let read_count = std::io::Read::by_ref(&mut stdout)
         .take((max_bytes.saturating_add(1)) as u64)
         .read_to_end(&mut output)
         .map_err(|error| format!("Could not read Git diff for an agent review: {error}"))?;
@@ -890,8 +886,7 @@ fn append_untracked_text_diff(root: &Path, output: &mut Vec<u8>) {
             continue;
         }
         let mut file_bytes = Vec::new();
-        if file
-            .by_ref()
+        if std::io::Read::by_ref(&mut file)
             .take((MAX_UNTRACKED_FILE_BYTES + 1) as u64)
             .read_to_end(&mut file_bytes)
             .is_err()

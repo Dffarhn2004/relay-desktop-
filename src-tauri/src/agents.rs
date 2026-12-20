@@ -14,7 +14,8 @@ use agent_client_protocol::v1::schema::{
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
     SessionNotification, SessionUpdate,
 };
-use agent_client_protocol::{AcpAgent, Client, SessionMessage};
+use agent_client_protocol::{AcpAgent, Client};
+use agent_client_protocol::v1::SessionMessage;
 use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -468,7 +469,7 @@ async fn handle_session_message(
     message: SessionMessage,
 ) -> Result<Option<String>, String> {
     match message {
-        SessionMessage::SessionMessage(dispatch) => {
+        SessionMessage::Message(dispatch) => {
             let app = app.clone();
             let run_id = run_id.to_string();
             let item_id = item_id.to_string();
@@ -541,7 +542,10 @@ async fn handle_session_message(
                 .map_err(|_| "Relay could not process a provider update".to_string())?;
             Ok(None)
         }
-        SessionMessage::StopReason(reason) => Ok(Some(format!("{reason:?}"))),
+        SessionMessage::PromptResponse(response) => {
+            let response = response.map_err(|_| "Provider prompt failed".to_string())?;
+            Ok(Some(format!("{:?}", response.stop_reason)))
+        }
         _ => Ok(None),
     }
 }
@@ -621,7 +625,7 @@ async fn execute_provider_run(
                     .block_task()
                     .await?;
                 connection
-                    .build_session(&cwd)?
+                    .build_session(&cwd)
                     .block_task()
                     .start_session()
                     .await

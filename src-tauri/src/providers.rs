@@ -12,6 +12,13 @@ use crate::projects::project_for_memory;
 use crate::security::{is_excluded_root, is_link_or_reparse_point, resolve_project_path, verify_registered_root};
 use crate::state::AppState;
 
+fn executable_label(executable: Option<&Path>) -> String {
+    executable
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Not found".into())
+}
+
 fn path_candidates(name: &str) -> Vec<String> {
     let mut candidates = vec![name.to_string()];
     #[cfg(windows)]

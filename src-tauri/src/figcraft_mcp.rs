@@ -448,7 +448,7 @@ pub async fn disconnect_all_figcraft() {
 pub async fn get_figcraft_project_mcp_status(
     project_id: String,
     state: State<'_, AppState>,
-) -> FigCraftMcpStatus {
+) -> Result<FigCraftMcpStatus, String> {
     let detected = resolve_cli_for_state(&state, None).ok();
     let roots = scoped_roots(&state, &project_id);
     let mut sessions = sessions().lock().await;
@@ -465,19 +465,19 @@ pub async fn get_figcraft_project_mcp_status(
     }).unwrap_or(false);
     if is_active {
         let session = sessions.get(&project_id).expect("active session exists");
-        return FigCraftMcpStatus {
+        return Ok(FigCraftMcpStatus {
             installed: detected.is_some(),
             executable_name: detected.as_deref().and_then(executable_name),
             handshake_verified: true,
             connected: true,
             tools_available: session.tools_available,
             message: "FigCraft MCP is connected for this project's configured roots. Visible-window routing follows FigCraft's agent setting; the closed-app route is headless.".into(),
-        };
+        });
     }
     if let Some(mut stale) = sessions.remove(&project_id) {
         close_client(&mut stale.client).await;
     }
-    FigCraftMcpStatus {
+    Ok(FigCraftMcpStatus {
         installed: detected.is_some(),
         executable_name: detected.as_deref().and_then(executable_name),
         handshake_verified: false,
@@ -488,7 +488,7 @@ pub async fn get_figcraft_project_mcp_status(
         } else {
             "FigCraft CLI detected; this project has no active MCP session.".into()
         },
-    }
+    })
 }
 
 /// Discover the connected project's tools. Results and schemas are capped

@@ -10,6 +10,8 @@ mod settings;
 mod state;
 mod terminal;
 
+use tauri::Manager;
+
 pub use figcraft_mcp::{FigCraftMcpStatus, FigCraftMcpTool, FigCraftMcpToolList};
 pub use models::{
     AppSettings, EnqueuePromptInput, FigCraftRoots, FileEntry, GitChange, GitStatus,
