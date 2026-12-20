@@ -45,6 +45,8 @@ export interface QueueItem {
   approvedAt?: number | string | null;
   requiresApproval?: boolean;
   reviewBatchMember?: boolean;
+  linkedReviewCount?: number;
+  hasRetry?: boolean;
 }
 
 export interface ProviderStatus {

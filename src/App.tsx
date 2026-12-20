@@ -1073,8 +1073,13 @@ function App() {
   const deleteQueueItem = async (item: QueueItem) => {
     try {
       await invoke("delete_queue_item", { itemId: item.id });
-      setQueue((items) => items.filter((current) => current.id !== item.id));
-      setSelectedQueueItemId((current) => (current === item.id ? null : current));
+      if (activeProject) {
+        await refreshQueue(activeProject);
+        if (item.reviewBatchMember) void resumeReviewBatchesRef.current(activeProject.id);
+      } else {
+        setQueue((items) => items.filter((current) => current.id !== item.id));
+        setSelectedQueueItemId((current) => (current === item.id ? null : current));
+      }
       setNotice("Queued prompt removed.");
     } catch (value) {
       reportError(value);
@@ -2608,7 +2613,7 @@ function QueuePanel({
                     ) : item.status === "running" ? (
                       <button className="queue-run-action" disabled><Activity size={12} /> Running</button>
                     ) : item.status === "done" || item.status === "blocked" || item.status === "cancelled" ? (
-                      <button className="queue-run-action" onClick={() => onRetry(item)}><RefreshCw size={12} /> Queue again</button>
+                      <button className="queue-run-action" onClick={() => onRetry(item)} disabled={item.hasRetry} title={item.hasRetry ? "A retry is already queued for this task" : "Create a fresh queued copy"}><RefreshCw size={12} /> {item.hasRetry ? "Retry queued" : "Queue again"}</button>
                     ) : (
                       <button className="queue-run-action" disabled><LockKeyhole size={12} /> {statusLabels[item.status] ?? item.status}</button>
                     )
@@ -2619,14 +2624,14 @@ function QueuePanel({
                   ) : item.status === "running" ? (
                     <button className="queue-run-action" disabled><Activity size={12} /> Running</button>
                   ) : item.status === "done" || item.status === "blocked" || item.status === "cancelled" ? (
-                    <button className="queue-run-action" onClick={() => onRetry(item)}><RefreshCw size={12} /> Queue again</button>
+                    <button className="queue-run-action" onClick={() => onRetry(item)} disabled={item.hasRetry} title={item.hasRetry ? "A retry is already queued for this task" : "Create a fresh queued copy"}><RefreshCw size={12} /> {item.hasRetry ? "Retry queued" : "Queue again"}</button>
                   ) : (
                     <button className="queue-run-action" disabled><LockKeyhole size={12} /> {statusLabels[item.status] ?? item.status}</button>
                   )}
                   {(item.status === "queued" || item.status === "waiting") && (
                     <button className="queue-delete-action" onClick={() => onCancel(item)} title="Cancel queued prompt"><X size={12} /></button>
                   )}
-                  <button className="queue-delete-action" onClick={() => onDelete(item)} disabled={item.status === "running"} title="Remove from queue">
+                  <button className="queue-delete-action" onClick={() => onDelete(item)} disabled={item.status === "running" || (item.kind === "implementation" && Boolean(item.reviewBatchMember) && (item.linkedReviewCount ?? 0) > 0)} title={item.kind === "implementation" && Boolean(item.reviewBatchMember) && (item.linkedReviewCount ?? 0) > 0 ? "Remove linked review tasks first" : "Remove from queue"}>
                     <Trash2 size={12} />
                   </button>
                 </div>

@@ -60,6 +60,8 @@ pub struct QueueItem {
     pub requires_approval: bool,
     pub position: i64,
     pub review_batch_member: bool,
+    pub linked_review_count: i64,
+    pub has_retry: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

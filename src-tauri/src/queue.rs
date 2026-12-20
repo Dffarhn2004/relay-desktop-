@@ -111,13 +111,15 @@ fn queue_item_from_row(row: &Row<'_>) -> rusqlite::Result<QueueItem> {
         requires_approval,
         position: row.get(11)?,
         review_batch_member: row.get(12)?,
+        linked_review_count: row.get(13)?,
+        has_retry: row.get(14)?,
     })
 }
 
 fn queue_item_by_id(state: &AppState, item_id: &str) -> Result<QueueItem, String> {
     let db = state.lock_db()?;
     db.query_row(
-        "SELECT id, project_id, title, prompt, kind, provider, mode, status, created_at, updated_at, approved_at, position, EXISTS(SELECT 1 FROM review_batches rb WHERE rb.implementation_item_id = queue_items.id) OR EXISTS(SELECT 1 FROM review_batch_items rbi WHERE rbi.queue_item_id = queue_items.id) FROM queue_items WHERE id = ?1",
+        "SELECT id, project_id, title, prompt, kind, provider, mode, status, created_at, updated_at, approved_at, position, EXISTS(SELECT 1 FROM review_batches rb WHERE rb.implementation_item_id = queue_items.id) OR EXISTS(SELECT 1 FROM review_batch_items rbi WHERE rbi.queue_item_id = queue_items.id), (SELECT COUNT(*) FROM review_batches rb JOIN review_batch_items rbi ON rbi.batch_id = rb.id WHERE rb.implementation_item_id = queue_items.id), EXISTS(SELECT 1 FROM queue_retry_links retry_link WHERE retry_link.previous_item_id = queue_items.id) FROM queue_items WHERE id = ?1",
         [item_id],
         queue_item_from_row,
     )
@@ -240,7 +242,7 @@ pub fn list_queue(project_id: String, state: State<'_, AppState>) -> Result<Vec<
     project_for_memory(&state, &project_id)?;
     let db = state.lock_db()?;
     let mut statement = db
-        .prepare("SELECT qi.id, qi.project_id, qi.title, qi.prompt, qi.kind, qi.provider, qi.mode, CASE WHEN qi.status = 'queued' AND EXISTS (SELECT 1 FROM review_batch_items rbi JOIN review_batches rb ON rb.id = rbi.batch_id WHERE rbi.queue_item_id = qi.id AND (rb.diff_snapshot IS NULL OR EXISTS (SELECT 1 FROM review_batch_items prior JOIN queue_items previous_item ON previous_item.id = prior.queue_item_id WHERE prior.batch_id = rbi.batch_id AND prior.review_position < rbi.review_position AND previous_item.status != 'done'))) THEN 'waiting' ELSE qi.status END, qi.created_at, qi.updated_at, qi.approved_at, qi.position, EXISTS(SELECT 1 FROM review_batches rb WHERE rb.implementation_item_id = qi.id) OR EXISTS(SELECT 1 FROM review_batch_items rbi WHERE rbi.queue_item_id = qi.id) FROM queue_items qi WHERE qi.project_id = ?1 ORDER BY qi.position ASC, qi.created_at ASC")
+        .prepare("SELECT qi.id, qi.project_id, qi.title, qi.prompt, qi.kind, qi.provider, qi.mode, CASE WHEN qi.status = 'queued' AND EXISTS (SELECT 1 FROM review_batch_items rbi JOIN review_batches rb ON rb.id = rbi.batch_id WHERE rbi.queue_item_id = qi.id AND (rb.diff_snapshot IS NULL OR EXISTS (SELECT 1 FROM review_batch_items prior JOIN queue_items previous_item ON previous_item.id = prior.queue_item_id WHERE prior.batch_id = rbi.batch_id AND prior.review_position < rbi.review_position AND previous_item.status != 'done'))) THEN 'waiting' ELSE qi.status END, qi.created_at, qi.updated_at, qi.approved_at, qi.position, EXISTS(SELECT 1 FROM review_batches rb WHERE rb.implementation_item_id = qi.id) OR EXISTS(SELECT 1 FROM review_batch_items rbi WHERE rbi.queue_item_id = qi.id), (SELECT COUNT(*) FROM review_batches rb JOIN review_batch_items rbi ON rbi.batch_id = rb.id WHERE rb.implementation_item_id = qi.id), EXISTS(SELECT 1 FROM queue_retry_links retry_link WHERE retry_link.previous_item_id = qi.id) FROM queue_items qi WHERE qi.project_id = ?1 ORDER BY qi.position ASC, qi.created_at ASC")
         .map_err(|error| format!("Could not read prompt queue: {error}"))?;
     let rows = statement
         .query_map([project_id], queue_item_from_row)
@@ -310,6 +312,8 @@ pub fn enqueue_prompt(
         requires_approval,
         position: 0,
         review_batch_member: false,
+        linked_review_count: 0,
+        has_retry: false,
     };
     let db = state.lock_db()?;
     let pause_key = queue_pause_key(&item.project_id);
@@ -431,6 +435,8 @@ pub fn enqueue_review_batch(
         requires_approval: true,
         position: first_position,
         review_batch_member: true,
+        linked_review_count: review_prompts.len() as i64,
+        has_retry: false,
     });
     for (offset, review) in review_prompts.iter().enumerate() {
         items.push(QueueItem {
@@ -448,6 +454,8 @@ pub fn enqueue_review_batch(
             requires_approval: false,
             position: first_position + offset as i64 + 1,
             review_batch_member: true,
+            linked_review_count: 0,
+            has_retry: false,
         });
     }
     for item in &items {
@@ -755,19 +763,24 @@ pub fn delete_queue_item(item_id: String, state: State<'_, AppState>) -> Result<
     if matches!(item.status.as_str(), "running") {
         return Err("A running queue item cannot be removed".into());
     }
-    let db = state.lock_db()?;
-    let is_batch_implementation: bool = db
+    let mut db = state.lock_db()?;
+    let tx = db
+        .transaction()
+        .map_err(|error| format!("Could not start queue deletion: {error}"))?;
+    let linked_reviews: i64 = tx
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM review_batches WHERE implementation_item_id = ?1)",
+            "SELECT COUNT(*) FROM review_batches rb JOIN review_batch_items rbi ON rbi.batch_id = rb.id WHERE rb.implementation_item_id = ?1",
             [&item_id],
             |row| row.get(0),
         )
-        .map_err(|error| format!("Could not check review batch membership: {error}"))?;
-    if is_batch_implementation {
+        .map_err(|error| format!("Could not check linked review tasks: {error}"))?;
+    if item.kind == "implementation" && item.review_batch_member && linked_reviews > 0 {
         return Err("Remove this implementation's linked review tasks before removing it".into());
     }
-    db.execute("DELETE FROM queue_items WHERE id = ?1", [item_id])
+    tx.execute("DELETE FROM queue_items WHERE id = ?1", [&item_id])
         .map_err(|error| format!("Could not delete queue item: {error}"))?;
+    tx.commit()
+        .map_err(|error| format!("Could not save queue deletion: {error}"))?;
     Ok(())
 }
 
@@ -902,7 +915,7 @@ pub fn retry_queue_item(item_id: String, state: State<'_, AppState>) -> Result<Q
         .map_err(|error| format!("Could not start queue retry: {error}"))?;
     let previous = tx
         .query_row(
-            "SELECT id, project_id, title, prompt, kind, provider, mode, status, created_at, updated_at, approved_at, position, EXISTS(SELECT 1 FROM review_batches rb WHERE rb.implementation_item_id = queue_items.id) OR EXISTS(SELECT 1 FROM review_batch_items rbi WHERE rbi.queue_item_id = queue_items.id) FROM queue_items WHERE id = ?1",
+            "SELECT id, project_id, title, prompt, kind, provider, mode, status, created_at, updated_at, approved_at, position, EXISTS(SELECT 1 FROM review_batches rb WHERE rb.implementation_item_id = queue_items.id) OR EXISTS(SELECT 1 FROM review_batch_items rbi WHERE rbi.queue_item_id = queue_items.id), (SELECT COUNT(*) FROM review_batches rb JOIN review_batch_items rbi ON rbi.batch_id = rb.id WHERE rb.implementation_item_id = queue_items.id), EXISTS(SELECT 1 FROM queue_retry_links retry_link WHERE retry_link.previous_item_id = queue_items.id) FROM queue_items WHERE id = ?1",
             [&item_id],
             queue_item_from_row,
         )
@@ -961,6 +974,8 @@ pub fn retry_queue_item(item_id: String, state: State<'_, AppState>) -> Result<Q
         requires_approval: previous.requires_approval,
         position: 0,
         review_batch_member: previous.review_batch_member,
+        linked_review_count: previous.linked_review_count,
+        has_retry: false,
     };
     let batch_insert_position: Option<i64> = if previous_kind == "implementation" {
         tx.query_row(
@@ -1054,6 +1069,8 @@ mod tests {
             requires_approval: mode == "agent",
             position: 0,
             review_batch_member: false,
+            linked_review_count: 0,
+            has_retry: false,
         }
     }
 
