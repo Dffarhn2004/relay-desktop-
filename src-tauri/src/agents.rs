@@ -474,7 +474,7 @@ async fn handle_session_message(
             let run_id = run_id.to_string();
             let item_id = item_id.to_string();
             let output_bytes = output_bytes;
-            MatchDispatch::new(dispatch)
+            MatchDispatch::new(dispatch.into_raw())
                 .if_notification(async move |notification: SessionNotification| {
                     match notification.update {
                         SessionUpdate::AgentMessageChunk(chunk) => {
@@ -832,7 +832,7 @@ pub async fn respond_agent_permission(
 
 #[tauri::command]
 pub async fn cancel_agent_run(run_id: String) -> Result<(), String> {
-    let mut permission_count = {
+    let permission_count = {
         let mut active_runs = runs().lock().await;
         let run = active_runs
             .get_mut(&run_id)

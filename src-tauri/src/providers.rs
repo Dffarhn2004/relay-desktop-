@@ -82,7 +82,7 @@ pub fn discover_providers() -> Vec<ProviderStatus> {
                 id: (*id).into(),
                 label: (*label).into(),
                 installed: executable.is_some(),
-                executable_name: executable_label(executable.as_deref()),
+                executable_name: Some(executable_label(executable.as_deref())),
                 install_hint: (*install_hint).into(),
                 authentication: "Not checked; Relay does not read or store provider credentials".into(),
             }
