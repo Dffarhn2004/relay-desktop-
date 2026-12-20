@@ -22,7 +22,7 @@ const glyphs: Record<RelayIconName, ReactNode> = {
   ide: <><path d="m8 6-5 6 5 6M16 6l5 6-5 6M14 4l-4 16" /><circle cx="18.5" cy="18.5" r="2.5" /></>,
   design: <><rect x="3" y="3" width="18" height="18" rx="2" /><path d="M7 7h5v5H7zM14 7h3M14 10h3M7 15h10" /><path d="m16.5 13.5 4 4-3 1-1-5Z" /></>,
   files: <><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H10l2 2h6.5A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5Z" /><path d="M3.5 10h17" /></>,
-  search: <><circle cx="10.5" cy="10.5" r="6.5" /><path d="m15.5 15.5 5 5" /><path d="M8 10.5h5M10.5 8v5" /></>,
+  search: <><circle cx="10.5" cy="10.5" r="6.5" /><path d="m15.5 15.5 5 5" /></>,
   git: <><circle cx="6" cy="5" r="2" /><circle cx="18" cy="7" r="2" /><circle cx="12" cy="19" r="2" /><path d="M6 7v6a6 6 0 0 0 6 6M18 9v2a4 4 0 0 1-4 4h-2" /></>,
   memory: <><path d="M3 5.5c3-1 6-1 9 1v13c-3-2-6-2-9-1zM21 5.5c-3-1-6-1-9 1v13c3-2 6-2 9-1z" /><path d="M6 9h3M6 12h3M15 9h3M15 12h3" /></>,
   agents: <><circle cx="12" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><circle cx="18" cy="18" r="3" /><path d="m10.5 8.5-3 6M13.5 8.5l3 6M9 18h6" /></>,

@@ -3737,7 +3737,16 @@ function buildDesignToolArguments(
     const field = rawField as Record<string, unknown>;
     const values = Array.isArray(field.enum) ? field.enum.filter((value) => typeof value === "string") as string[] : [];
     if (values.length) {
-      const preferred = values.find((value) => /design|desktop|screen|create|generate/i.test(value)) ?? values[0];
+      const preferred = name.includes("viewport") || name.includes("device")
+        ? values.find((value) => /desktop/i.test(value))
+        : name.includes("mode") || name.includes("action")
+          ? values.find((value) => /design|create|generate/i.test(value))
+          : name.includes("format") || name.includes("output")
+            ? values.find((value) => /image|svg|png|json/i.test(value))
+            : typeof field.default === "string" && values.includes(field.default)
+              ? field.default
+              : undefined;
+      if (!preferred) return null;
       output[rawName] = preferred;
       continue;
     }
@@ -3894,7 +3903,7 @@ function RelayIconPreview() {
       <div className="icon-preview-controls">
         <div className="device-switch" aria-label="Preview icon size">
           {([16, 18, 24] as const).map((size) => (
-            <button key={size} className={iconSize === size ? "active" : ""} onClick={() => setIconSize(size)}>{size}px</button>
+            <button key={size} className={iconSize === size ? "active" : ""} aria-pressed={iconSize === size} onClick={() => setIconSize(size)}>{size}px</button>
           ))}
         </div>
         <button className={active ? "icon-state-toggle active" : "icon-state-toggle"} aria-pressed={active} onClick={() => setActive((value) => !value)}>
