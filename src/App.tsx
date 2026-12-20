@@ -205,6 +205,7 @@ function App() {
   const resumeReviewBatchesRef = useRef<(projectId: string) => Promise<void>>(async () => undefined);
   const pendingReviewResumeProjects = useRef(new Set<string>());
   const pendingCancelItemIds = useRef(new Set<string>());
+  const cancellingRunIds = useRef(new Set<string>());
   const filePathMutationVersion = useRef(0);
   const filePathMutationInFlight = useRef(0);
   const [respondingPermissionIds, setRespondingPermissionIds] = useState<string[]>([]);
@@ -223,6 +224,8 @@ function App() {
   const [terminalOpen, setTerminalOpen] = useState(true);
   const [paletteMode, setPaletteMode] = useState<"files" | "commands" | "help" | null>(null);
   const [paletteQuery, setPaletteQuery] = useState("");
+  const [editorFocusRequest, setEditorFocusRequest] = useState(0);
+  const paletteReturnFocusRef = useRef<HTMLElement | null>(null);
   const [projectTransitioning, setProjectTransitioning] = useState(false);
   const projectTransitioningRef = useRef(false);
   const [editorLayoutReadyProjectId, setEditorLayoutReadyProjectId] = useState<string | null>(null);
@@ -484,6 +487,7 @@ function App() {
         event.kind === "error" ||
         (event.kind === "status" && ["completed", "error", "cancelled"].includes(event.state ?? ""));
       if (terminalState) {
+        cancellingRunIds.current.delete(event.runId);
         setActiveRunId((current) => (current === event.runId ? null : current));
         setQueue((items) =>
           items.map((item) =>
@@ -869,29 +873,32 @@ function App() {
       setSelectedQueueItemId(item.id);
       const run = await invoke<AgentRun>("start_agent_run", { itemId: item.id });
       runModes.current.set(run.runId, run.mode);
-      const pending = pendingAgentEvents.current.get(run.runId) ?? [];
+      let pending = pendingAgentEvents.current.get(run.runId) ?? [];
       pendingAgentEvents.current.delete(run.runId);
-      const terminalEvent = [...pending].reverse().find(
-        (event) =>
-          event.kind === "complete" ||
-          event.kind === "error" ||
-          (event.kind === "status" && ["completed", "error", "cancelled"].includes(event.state ?? "")),
-      );
+      const cancellationRequested = pendingCancelItemIds.current.delete(item.id);
+      const isTerminalEvent = (event: AgentEvent) =>
+        event.kind === "complete" ||
+        event.kind === "error" ||
+        (event.kind === "status" && ["completed", "error", "cancelled"].includes(event.state ?? ""));
+      let terminalEvent = [...pending].reverse().find(isTerminalEvent);
+      let cancellationError: unknown = null;
+      if (cancellationRequested && !terminalEvent) {
+        cancellingRunIds.current.add(run.runId);
+        try {
+          await invoke("cancel_agent_run", { runId: run.runId });
+        } catch (value) {
+          cancellationError = value;
+        }
+        const eventsAfterCancelRequest = pendingAgentEvents.current.get(run.runId) ?? [];
+        pendingAgentEvents.current.delete(run.runId);
+        pending = [...pending, ...eventsAfterCancelRequest];
+        terminalEvent = [...pending].reverse().find(isTerminalEvent);
+        if (cancellationError || terminalEvent) cancellingRunIds.current.delete(run.runId);
+      }
       const initialStatus = terminalEvent
         ? terminalEvent.kind === "complete" ? "completed" : terminalEvent.kind === "error" ? "error" : terminalEvent.state ?? run.status
         : run.status;
-      if (pendingCancelItemIds.current.delete(item.id) && !terminalEvent) {
-        try {
-          await invoke("cancel_agent_run", { runId: run.runId });
-          setRunSessions((current) => ({ ...current, [item.id]: { run, status: "cancelled", events: pending } }));
-          setQueue((items) => items.map((current) => current.id === item.id ? { ...current, status: "cancelled" } : current));
-          setActiveRunId(null);
-          setNotice("Agent task stopped while it was starting.");
-          return;
-        } catch (value) {
-          reportError(value);
-        }
-      }
+      if (cancellationError && !terminalEvent) reportError(cancellationError);
       setRunSessions((current) => ({
         ...current,
         [item.id]: { run, status: initialStatus, events: pending },
@@ -913,7 +920,15 @@ function App() {
             : current,
         ),
       );
-      setNotice("Started " + (item.title || "queued task") + ".");
+      if (cancellationRequested && !terminalEvent && !cancellationError) {
+        setNotice("Stop requested. Waiting for the provider to finish…");
+      } else if (cancellationRequested && !terminalEvent && cancellationError) {
+        setNotice("The stop request failed. The task is still active.");
+      } else if (cancellationRequested && terminalEvent) {
+        setNotice("The task finished while the stop request was being processed.");
+      } else {
+        setNotice("Started " + (item.title || "queued task") + ".");
+      }
       if (terminalEvent?.kind === "complete") {
         void continueReviewBatchRef.current(item.id);
       }
@@ -1046,31 +1061,21 @@ function App() {
   const cancelAgentRun = async () => {
     if (!activeRunId) {
       if (startingRunItemId) {
+        const requestWasPending = pendingCancelItemIds.current.has(startingRunItemId);
         pendingCancelItemIds.current.add(startingRunItemId);
-        setNotice("Stop requested. Waiting for the provider to finish starting…");
+        if (!requestWasPending) setNotice("Stop requested. Waiting for the provider to finish starting…");
         setError(null);
       }
       return;
     }
+    if (cancellingRunIds.current.has(activeRunId)) return;
+    cancellingRunIds.current.add(activeRunId);
     try {
       await invoke("cancel_agent_run", { runId: activeRunId });
-      setRunSessions((current) => {
-        const next = { ...current };
-        for (const [itemId, session] of Object.entries(next)) {
-          if (session.run.runId === activeRunId) next[itemId] = { ...session, status: "cancelled" };
-        }
-        return next;
-      });
-      setQueue((items) =>
-        items.map((item) =>
-          item.id === Object.values(runSessions).find((session) => session.run.runId === activeRunId)?.run.itemId
-            ? { ...item, status: "cancelled" }
-            : item,
-        ),
-      );
-      setActiveRunId(null);
-      setNotice("Agent task stopped.");
+      setError(null);
+      setNotice("Stop requested. Waiting for the provider to finish…");
     } catch (value) {
+      cancellingRunIds.current.delete(activeRunId);
       reportError(value);
     }
   };
@@ -1358,8 +1363,18 @@ function App() {
   };
 
   const openPalette = useCallback((mode: "files" | "commands" | "help") => {
+    if (!paletteMode) {
+      paletteReturnFocusRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     setPaletteQuery("");
     setPaletteMode(mode);
+  }, [paletteMode]);
+
+  const closePalette = useCallback(() => {
+    const returnFocus = paletteReturnFocusRef.current;
+    setPaletteMode(null);
+    window.requestAnimationFrame(() => returnFocus?.focus());
   }, []);
 
   const paletteCommands: PaletteCommand[] = [
@@ -1384,9 +1399,10 @@ function App() {
       const key = event.key.toLowerCase();
       if (event.key === "Escape" && paletteMode) {
         event.preventDefault();
-        setPaletteMode(null);
+        closePalette();
         return;
       }
+      if (paletteMode || memoryOpen || approvalItem || editingQueueItem) return;
 
       if (event.ctrlKey && event.shiftKey && key === "p") {
         event.preventDefault();
@@ -1408,17 +1424,17 @@ function App() {
         setWorkspace((["hybrid", "chat", "ide", "design"] as WorkspaceMode[])[Number(event.key) - 1]);
         return;
       }
-      if (event.ctrlKey && key === "s") {
+      if (event.ctrlKey && key === "s" && target?.closest(".editor-pane")) {
         event.preventDefault();
         void saveFile();
         return;
       }
-      if (event.ctrlKey && key === "w" && !target?.closest("input, textarea, select")) {
+      if (event.ctrlKey && key === "w" && target?.closest(".editor-pane")) {
         event.preventDefault();
         if (selectedFile) closeFile(selectedFile);
         return;
       }
-      if (event.ctrlKey && event.key === "Tab" && !target?.closest("input, textarea, select")) {
+      if (event.ctrlKey && event.key === "Tab" && target?.closest(".editor-pane")) {
         event.preventDefault();
         if (openTabs.length > 1 && selectedFile) {
           const index = openTabs.indexOf(selectedFile);
@@ -1471,8 +1487,12 @@ function App() {
   }, [
     activeRunId,
     closeFile,
+    closePalette,
     openPalette,
     deleteQueueItem,
+    editingQueueItem,
+    approvalItem,
+    memoryOpen,
     moveQueueItem,
     openTabs,
     paletteMode,
@@ -1687,6 +1707,7 @@ function App() {
                   busy={busy}
                   readOnly={projectTransitioning || editorLayoutLoading}
                   terminalOpen={terminalOpen}
+                  focusRequest={editorFocusRequest}
                   restoring={editorLayoutLoading}
                   restoreError={editorLayoutError}
                   onRetryRestore={() => {
@@ -1798,11 +1819,12 @@ function App() {
           commands={paletteCommands}
           files={flattenFiles(fileTree).filter((entry) => entry.kind === "file")}
           onQueryChange={setPaletteQuery}
-          onClose={() => setPaletteMode(null)}
+          onClose={closePalette}
           onOpenFile={(path) => {
             if (workspace === "chat" || workspace === "design") setWorkspace("hybrid");
             setActivity("explorer");
             setSidePanelOpen(true);
+            setEditorFocusRequest((request) => request + 1);
             void openFile(path);
           }}
         />
@@ -2559,6 +2581,7 @@ function EditorPane({
   busy,
   readOnly,
   terminalOpen,
+  focusRequest,
   restoring,
   restoreError,
   onRetryRestore,
@@ -2579,6 +2602,7 @@ function EditorPane({
   busy: boolean;
   readOnly: boolean;
   terminalOpen: boolean;
+  focusRequest: number;
   restoring: boolean;
   restoreError: string | null;
   onRetryRestore: () => void;
@@ -2590,8 +2614,27 @@ function EditorPane({
   onSave: () => void;
   onToggleTerminal: () => void;
 }) {
+  const editorPaneRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!focusRequest || !selectedFile || restoring) return;
+    let frame = 0;
+    let attempts = 0;
+    const focusEditor = () => {
+      const editor = editorPaneRef.current?.querySelector<HTMLElement>(".cm-content");
+      if (editor) {
+        editor.focus();
+        return;
+      }
+      attempts += 1;
+      if (attempts < 60) frame = window.requestAnimationFrame(focusEditor);
+    };
+    frame = window.requestAnimationFrame(focusEditor);
+    return () => window.cancelAnimationFrame(frame);
+  }, [focusRequest, selectedFile, restoring]);
+
   return (
-    <section className={terminalOpen ? "editor-pane" : "editor-pane terminal-collapsed"}>
+    <section ref={editorPaneRef} className={terminalOpen ? "editor-pane" : "editor-pane terminal-collapsed"}>
       <div className="pane-tabbar">
         <div className="pane-tabs">
           {openTabs.length === 0 ? (
