@@ -200,6 +200,7 @@ function App() {
   const continueReviewBatchRef = useRef<(itemId: string) => Promise<void>>(async () => undefined);
   const advancingReviewBatchItems = useRef(new Set<string>());
   const resumeReviewBatchesRef = useRef<(projectId: string) => Promise<void>>(async () => undefined);
+  const pendingReviewResumeProjects = useRef(new Set<string>());
   const [respondingPermissionIds, setRespondingPermissionIds] = useState<string[]>([]);
   const [resolvedPermissionIds, setResolvedPermissionIds] = useState<string[]>([]);
   const pendingAgentEvents = useRef(new Map<string, AgentEvent[]>());
@@ -430,6 +431,12 @@ function App() {
       // Editor layout is a convenience; the project and file contents remain intact if storage is unavailable.
     }
   }, [activeProject?.id, editorLayoutReadyProjectId, openTabs, selectedFile]);
+
+  useEffect(() => {
+    if (activeRunId || startingRunItemId || !activeProject) return;
+    if (!pendingReviewResumeProjects.current.delete(activeProject.id)) return;
+    void resumeReviewBatchesRef.current(activeProject.id);
+  }, [activeProject?.id, activeRunId, startingRunItemId]);
 
   useEffect(() => {
     if (!("__TAURI_INTERNALS__" in window)) return;
@@ -839,6 +846,7 @@ function App() {
   continueReviewBatchRef.current = continueReviewBatch;
 
   const resumeReviewBatches = async (projectId: string) => {
+    if (activeRunId || startingRunItemId) return;
     const key = "project:" + projectId;
     if (advancingReviewBatchItems.current.has(key)) return;
     advancingReviewBatchItems.current.add(key);
@@ -1075,7 +1083,13 @@ function App() {
       await invoke("delete_queue_item", { itemId: item.id });
       if (activeProject) {
         await refreshQueue(activeProject);
-        if (item.reviewBatchMember) void resumeReviewBatchesRef.current(activeProject.id);
+        if (item.reviewBatchMember) {
+          pendingReviewResumeProjects.current.add(activeProject.id);
+          if (!activeRunId && !startingRunItemId) {
+            pendingReviewResumeProjects.current.delete(activeProject.id);
+            void resumeReviewBatchesRef.current(activeProject.id);
+          }
+        }
       } else {
         setQueue((items) => items.filter((current) => current.id !== item.id));
         setSelectedQueueItemId((current) => (current === item.id ? null : current));
@@ -2935,8 +2949,8 @@ function DesignWorkspace({
                     <Play size={12} /> Resume queue
                   </button>
                 ) : (
-                  <button className="secondary-button" onClick={() => onRetryDesignTask(item)} disabled={busy}>
-                    <RefreshCw size={12} /> Queue again
+                  <button className="secondary-button" onClick={() => onRetryDesignTask(item)} disabled={busy || item.hasRetry} title={item.hasRetry ? "A retry is already queued for this task" : "Create a fresh queued copy"}>
+                    <RefreshCw size={12} /> {item.hasRetry ? "Retry queued" : "Queue again"}
                   </button>
                 )}
               </div>

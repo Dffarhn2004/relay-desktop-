@@ -760,13 +760,25 @@ pub fn update_queue_item(
 #[tauri::command]
 pub fn delete_queue_item(item_id: String, state: State<'_, AppState>) -> Result<(), String> {
     let item = queue_item_by_id(&state, &item_id)?;
-    if matches!(item.status.as_str(), "running") {
-        return Err("A running queue item cannot be removed".into());
-    }
     let mut db = state.lock_db()?;
     let tx = db
         .transaction()
         .map_err(|error| format!("Could not start queue deletion: {error}"))?;
+    let current_status: String = tx
+        .query_row("SELECT status FROM queue_items WHERE id = ?1", [&item_id], |row| row.get(0))
+        .optional()
+        .map_err(|error| format!("Could not recheck queue item status: {error}"))?
+        .ok_or_else(|| "Queue item was not found".to_string())?;
+    if current_status == "running" {
+        return Err("A running queue item cannot be removed".into());
+    }
+    let is_batch_implementation: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM review_batches WHERE implementation_item_id = ?1)",
+            [&item_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Could not check review batch membership: {error}"))?;
     let linked_reviews: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM review_batches rb JOIN review_batch_items rbi ON rbi.batch_id = rb.id WHERE rb.implementation_item_id = ?1",
@@ -774,11 +786,29 @@ pub fn delete_queue_item(item_id: String, state: State<'_, AppState>) -> Result<
             |row| row.get(0),
         )
         .map_err(|error| format!("Could not check linked review tasks: {error}"))?;
-    if item.kind == "implementation" && item.review_batch_member && linked_reviews > 0 {
+    if item.kind == "implementation" && is_batch_implementation && linked_reviews > 0 {
         return Err("Remove this implementation's linked review tasks before removing it".into());
     }
+    let linked_review_batch_id: Option<String> = if REVIEW_KINDS.contains(&item.kind.as_str()) {
+        tx.query_row(
+            "SELECT batch_id FROM review_batch_items WHERE queue_item_id = ?1",
+            [&item_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("Could not check linked review batch: {error}"))?
+    } else {
+        None
+    };
     tx.execute("DELETE FROM queue_items WHERE id = ?1", [&item_id])
         .map_err(|error| format!("Could not delete queue item: {error}"))?;
+    if let Some(batch_id) = linked_review_batch_id {
+        tx.execute(
+            "DELETE FROM review_batches WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM review_batch_items WHERE batch_id = ?1)",
+            [&batch_id],
+        )
+        .map_err(|error| format!("Could not clear an empty review batch: {error}"))?;
+    }
     tx.commit()
         .map_err(|error| format!("Could not save queue deletion: {error}"))?;
     Ok(())
