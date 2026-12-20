@@ -2849,6 +2849,7 @@ function ChatWorkspace({
   onPermissionChoice,
   onCancelRun,
   designMode = false,
+  queuePaused = false,
   designTasks = [],
   figcraftConnected = false,
   onCreateDesignFromConversation,
@@ -2880,6 +2881,7 @@ function ChatWorkspace({
   onPermissionChoice: (itemId: string, event: AgentEvent, optionId: string) => void;
   onCancelRun: () => void;
   designMode?: boolean;
+  queuePaused?: boolean;
   designTasks?: QueueItem[];
   figcraftConnected?: boolean;
   onCreateDesignFromConversation?: (request: string, response: string) => void;
@@ -2997,7 +2999,8 @@ function ChatWorkspace({
           <section className="design-queue-inline" aria-label="FigCraft design queue">
             <div className="design-queue-heading">
               <div><Layers3 size={13} /><strong>Design queue</strong></div>
-              <span>{designTasks.length} task{designTasks.length === 1 ? "" : "s"}</span>
+              <span>{queuePaused ? "Queue paused" : designTasks.length + " task" + (designTasks.length === 1 ? "" : "s")}</span>
+              {queuePaused && <button className="secondary-button" onClick={onResumeDesignQueue} disabled={busy}>Resume queue</button>}
             </div>
             {designTasks.slice(0, 4).map((item) => (
               <div className="design-queue-row" key={item.id}>
@@ -3006,7 +3009,7 @@ function ChatWorkspace({
                   <small>{statusLabels[item.status] ?? item.status}</small>
                 </div>
                 {item.status === "queued" || item.status === "blocked" || item.status === "awaiting_approval" ? (
-                  <button className="secondary-button" onClick={() => onAuthorizeDesignTask?.(item)} disabled={busy}>
+                  <button className="secondary-button" onClick={() => onAuthorizeDesignTask?.(item)} disabled={busy || queuePaused}>
                     <ShieldCheck size={11} /> {item.status === "awaiting_approval" ? "Review" : "Approve"}
                   </button>
                 ) : item.status === "approved" ? (
@@ -3684,6 +3687,7 @@ function DesignWorkspace({
             onPermissionChoice={onPermissionChoice}
             onCancelRun={onCancelRun}
             designMode
+            queuePaused={queuePaused}
             designTasks={designTasks}
             figcraftConnected={Boolean(figcraft?.connected)}
             onCreateDesignFromConversation={onCreateDesignFromConversation}
@@ -3700,14 +3704,21 @@ function DesignWorkspace({
 }
 
 function chooseDesignTool(tools: FigCraftMcpTool[]): FigCraftMcpTool | null {
-  const designTerms = ["design", "mockup", "prototype", "wireframe", "frame", "screen", "component", "render", "visual", "layout", "generate", "create"];
-  const readOnlyTerms = ["read", "list", "search", "inspect", "get", "fetch", "export"];
+  const designTerms = ["design", "mockup", "prototype", "wireframe", "frame", "screen", "component", "visual", "layout"];
+  const actionTerms = ["create", "generate", "render", "build", "apply", "update", "add", "draw", "make"];
+  const readOnlyPrefixes = ["get", "read", "list", "search", "inspect", "fetch", "export", "find", "query", "load", "view", "show"];
   const scored = tools.map((tool) => {
-    const name = tool.name.toLowerCase();
+    const nameTokens = tool.name.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
     const description = (tool.description ?? "").toLowerCase();
-    const combined = name + " " + description;
-    const score = designTerms.reduce((total, term) => total + (name.includes(term) ? 3 : combined.includes(term) ? 1 : 0), 0)
-      - readOnlyTerms.reduce((total, term) => total + (name.includes(term) ? 2 : 0), 0);
+    const hasReadOnlyPrefix = nameTokens.length > 0 && readOnlyPrefixes.includes(nameTokens[0]);
+    const hasDesignContext = designTerms.some((term) => nameTokens.includes(term) || description.includes(term));
+    const hasDescriptionAction = actionTerms.some((term) => description.includes(term));
+    const hasNamedAction = actionTerms.some((term) => nameTokens.includes(term))
+      || (["design", "prototype", "wireframe"].includes(nameTokens[0]) && hasDescriptionAction);
+    const score = hasReadOnlyPrefix || !hasDesignContext || !hasNamedAction
+      ? 0
+      : designTerms.reduce((total, term) => total + (nameTokens.includes(term) ? 3 : description.includes(term) ? 1 : 0), 0)
+        + actionTerms.reduce((total, term) => total + (nameTokens.includes(term) ? 3 : 0), 0);
     return { tool, score };
   }).filter((entry) => entry.score > 0).sort((left, right) => right.score - left.score);
   if (!scored.length || (scored.length > 1 && scored[0].score === scored[1].score)) return null;
