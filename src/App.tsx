@@ -726,6 +726,10 @@ function App() {
       setError("Write an implementation prompt first. The review prompts will follow it in the queue.");
       return;
     }
+    if (agentMode !== "agent") {
+      setError("Switch to Agent mode before stacking an implementation with reviews. Ask and Plan stay read-only.");
+      return;
+    }
     try {
       setBusy(true);
       setError(null);
@@ -2274,7 +2278,7 @@ function ChatWorkspace({
                   <Layers3 size={12} /> Stack prompt
                 </button>
               )}
-              <button className="secondary-button reviews-button" onClick={onStackWithReviews} disabled={busy || !prompt.trim()} title="Stack implementation followed by code, UI, and security reviews">
+              <button className="secondary-button reviews-button" onClick={onStackWithReviews} disabled={busy || !prompt.trim() || agentMode !== "agent"} title={agentMode === "agent" ? "Stack an approval-gated implementation followed by code, UI, and security reviews" : "Switch to Agent mode to stack an implementation with reviews"}>
                 <ShieldCheck size={13} />
                 Stack + reviews
               </button>

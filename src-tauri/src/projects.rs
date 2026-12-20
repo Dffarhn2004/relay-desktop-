@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::models::{FileEntry, GitChange, GitStatus, Project, SearchMatch, SearchResult};
 use crate::security::{
     canonicalize_selected_root, contains_high_confidence_secret, is_link_or_reparse_point,
-    reject_sensitive_project_file, replace_file_atomically, resolve_project_path,
+    is_hidden_directory_name, reject_sensitive_project_file, replace_file_atomically, resolve_project_path,
     should_hide_relative_path, verify_registered_root, MAX_TEXT_FILE_BYTES,
 };
 use crate::state::AppState;
@@ -197,11 +197,12 @@ fn collect_tree(
             Ok(relative) => relative,
             Err(_) => continue,
         };
-        if should_hide_relative_path(relative) {
+        let is_directory = metadata.is_dir();
+        if should_hide_relative_path(relative)
+            || (is_directory && is_hidden_directory_name(&entry.file_name().to_string_lossy()))
+        {
             continue;
         }
-
-        let is_directory = metadata.is_dir();
         let relative_text = relative
             .components()
             .map(|component| component.as_os_str().to_string_lossy())

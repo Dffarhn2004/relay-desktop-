@@ -175,6 +175,10 @@ pub fn should_hide_relative_path(relative: &Path) -> bool {
     is_sensitive_name(file_name)
 }
 
+pub fn is_hidden_directory_name(name: &str) -> bool {
+    HIDDEN_DIRECTORY_NAMES.contains(&name.to_lowercase().as_str())
+}
+
 pub fn is_excluded_root(relative: &Path) -> bool {
     relative.components().any(|component| match component {
         Component::Normal(value) => {

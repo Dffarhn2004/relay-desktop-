@@ -479,10 +479,10 @@ pub async fn get_figcraft_project_mcp_status(
         handshake_verified: false,
         connected: false,
         tools_available: 0,
-        message: if roots.is_err() {
-            "FigCraft CLI detected, but this project has no valid configured MCP roots.".into()
-        } else {
-            "FigCraft CLI detected; this project has no active MCP session.".into()
+        message: match (detected.is_some(), roots.is_err()) {
+            (false, _) => "FigCraft CLI was not detected. Install it or choose its executable in Settings.".into(),
+            (true, true) => "FigCraft CLI detected, but this project has no valid configured MCP roots.".into(),
+            (true, false) => "FigCraft CLI detected; this project has no active MCP session.".into(),
         },
     })
 }
