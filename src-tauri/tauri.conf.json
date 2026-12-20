@@ -29,6 +29,7 @@
   "bundle": {
     "active": true,
     "targets": ["msi", "nsis"],
+    "icon": ["icons/icon.png", "icons/icon.ico"],
     "category": "DeveloperTool",
     "shortDescription": "A local-first coding and design workspace",
     "longDescription": "Relay brings project files, agent conversations, prompt queues, reviews, and design tools into one desktop workspace."
