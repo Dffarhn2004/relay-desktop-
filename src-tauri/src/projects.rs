@@ -371,7 +371,7 @@ pub fn delete_project_path(
         let mut operation: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
         operation.wFunc = FO_DELETE;
         operation.pFrom = source_wide.as_ptr();
-        operation.fFlags = FOF_ALLOWUNDO | FOF_WANTNUKEWARNING;
+        operation.fFlags = (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING) as u16;
         let result = unsafe { SHFileOperationW(&mut operation) };
         if result != 0 {
             return Err(format!(
