@@ -1089,3 +1089,28 @@ pub(crate) fn git_diff_for_agent(
 pub(crate) fn project_for_memory(state: &AppState, project_id: &str) -> Result<Project, String> {
     project_by_id(state, project_id)
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_tree_hides_root_git_and_sensitive_files() {
+        let root = std::env::temp_dir().join(format!("relay-tree-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join(".git")).expect("create git folder");
+        fs::create_dir_all(root.join("src")).expect("create source folder");
+        fs::write(root.join(".git/config"), "private git data").expect("write git fixture");
+        fs::write(root.join(".env"), "API_KEY=secret").expect("write secret fixture");
+        fs::write(root.join("src/main.rs"), "fn main() {}\\n").expect("write source fixture");
+        let mut entries = Vec::new();
+        let result = collect_tree(&root, &root, 1, 4, &mut entries);
+        let _ = fs::remove_dir_all(&root);
+        result.expect("collect safe project tree");
+        let paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert!(paths.contains(&"src"));
+        assert!(paths.contains(&"src/main.rs"));
+        assert!(!paths.iter().any(|path| path.starts_with(".git")));
+        assert!(!paths.contains(&".env"));
+    }
+}

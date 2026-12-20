@@ -39,6 +39,9 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --no-frozen-lockfile
 
+      - name: Run Rust safety checks
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
       - name: Build Windows installers
         run: pnpm tauri build --bundles msi,nsis
 

@@ -98,14 +98,7 @@ pub(crate) fn claim_agent_run(
     }
     let project = project_for_memory(state, &item.project_id)?;
     let project_path = verify_registered_root(Path::new(&project.path))?;
-    let read_only = item.mode != "agent" || REVIEW_KINDS.contains(&item.kind.as_str());
-
-    if read_only && !matches!(item.status.as_str(), "queued" | "ready") {
-        return Err("Ask, Plan, and review tasks must be queued or ready before they can run".into());
-    }
-    if !read_only && (item.status != "approved" || item.approved_at.is_none()) {
-        return Err("Approve this Agent task before it can run".into());
-    }
+    let read_only = validate_run_permission(&item)?;
 
     // Resolve and read memory before changing queue status, so an invalid
     // memory path cannot leave an item stuck in `running`.
@@ -137,6 +130,17 @@ pub(crate) fn claim_agent_run(
         memory,
         read_only,
     })
+}
+
+fn validate_run_permission(item: &QueueItem) -> Result<bool, String> {
+    let read_only = item.mode != "agent" || REVIEW_KINDS.contains(&item.kind.as_str());
+    if read_only && !matches!(item.status.as_str(), "queued" | "ready") {
+        return Err("Ask, Plan, and review tasks must be queued or ready before they can run".into());
+    }
+    if !read_only && (item.status != "approved" || item.approved_at.is_none()) {
+        return Err("Approve this Agent task before it can run".into());
+    }
+    Ok(read_only)
 }
 
 /// Complete or block an active provider run. The renderer has no command that
@@ -558,4 +562,44 @@ pub fn retry_queue_item(item_id: String, state: State<'_, AppState>) -> Result<Q
     )
     .map_err(|error| format!("Could not retry queue item: {error}"))?;
     Ok(retry)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(mode: &str, status: &str, approved_at: Option<&str>) -> QueueItem {
+        QueueItem {
+            id: "test-item".into(),
+            project_id: "test-project".into(),
+            title: "Test task".into(),
+            prompt: "Test prompt".into(),
+            kind: "implementation".into(),
+            provider: "codex".into(),
+            mode: mode.into(),
+            status: status.into(),
+            created_at: "2026-12-20T00:00:00Z".into(),
+            updated_at: "2026-12-20T00:00:00Z".into(),
+            approved_at: approved_at.map(str::to_string),
+            requires_approval: mode == "agent",
+            position: 0,
+        }
+    }
+
+    #[test]
+    fn agent_writes_require_persisted_approval() {
+        assert!(validate_run_permission(&item("agent", "queued", None)).is_err());
+        assert!(validate_run_permission(&item("agent", "approved", None)).is_err());
+        assert_eq!(
+            validate_run_permission(&item("agent", "approved", Some("2026-12-20T00:00:00Z"))),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn ask_and_plan_runs_remain_read_only() {
+        assert_eq!(validate_run_permission(&item("ask", "queued", None)), Ok(true));
+        assert_eq!(validate_run_permission(&item("plan", "ready", None)), Ok(true));
+    }
 }

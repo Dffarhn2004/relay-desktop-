@@ -321,3 +321,65 @@ pub fn replace_file_atomically(source: &Path, destination: &Path) -> io::Result<
         fs::rename(source, destination)
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempProject(PathBuf);
+
+    impl TempProject {
+        fn new() -> Self {
+            let path = env::temp_dir().join(format!("relay-security-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&path).expect("create temporary test project");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempProject {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn hidden_directory_names_are_case_insensitive() {
+        assert!(is_hidden_directory_name(".git"));
+        assert!(is_hidden_directory_name(".GIT"));
+        assert!(is_hidden_directory_name("node_modules"));
+        assert!(!is_hidden_directory_name("src"));
+    }
+
+    #[test]
+    fn project_path_resolution_rejects_traversal_and_accepts_scoped_files() {
+        let project = TempProject::new();
+        fs::create_dir(project.0.join("src")).expect("create source folder");
+        assert!(resolve_project_path(&project.0, "../outside.txt", true).is_err());
+        assert!(resolve_project_path(&project.0, "src/../../outside.txt", true).is_err());
+        assert_eq!(
+            resolve_project_path(&project.0, "src/main.rs", true).expect("resolve scoped file"),
+            project.0.join("src/main.rs")
+        );
+    }
+
+    #[test]
+    fn high_confidence_secret_patterns_are_detected() {
+        assert!(contains_high_confidence_secret("GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz"));
+        assert!(contains_high_confidence_secret("const API_KEY = \\\"private-value\\\""));
+        assert!(!contains_high_confidence_secret("API_KEY=process.env.API_KEY"));
+        assert!(!contains_high_confidence_secret("const label = \\\"public demo\\\""));
+    }
+
+    #[test]
+    fn atomic_replacement_replaces_existing_project_file() {
+        let project = TempProject::new();
+        let source = project.0.join(".relay-save.tmp");
+        let destination = project.0.join("file.txt");
+        fs::write(&source, "new contents").expect("write replacement");
+        fs::write(&destination, "old contents").expect("write original");
+        replace_file_atomically(&source, &destination).expect("atomically replace file");
+        assert_eq!(fs::read_to_string(destination).expect("read replaced file"), "new contents");
+        assert!(!source.exists());
+    }
+}
