@@ -52,6 +52,19 @@ impl AppState {
                     approved_at TEXT,
                     position INTEGER NOT NULL DEFAULT 0
                  );
+                 CREATE TABLE IF NOT EXISTS review_batches (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    implementation_item_id TEXT NOT NULL UNIQUE REFERENCES queue_items(id) ON DELETE CASCADE,
+                    diff_snapshot TEXT,
+                    created_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS review_batch_items (
+                    batch_id TEXT NOT NULL REFERENCES review_batches(id) ON DELETE CASCADE,
+                    queue_item_id TEXT NOT NULL UNIQUE REFERENCES queue_items(id) ON DELETE CASCADE,
+                    review_position INTEGER NOT NULL,
+                    PRIMARY KEY(batch_id, queue_item_id)
+                 );
                  CREATE INDEX IF NOT EXISTS queue_items_project_created
                     ON queue_items(project_id, created_at);
                  CREATE TABLE IF NOT EXISTS figcraft_roots (

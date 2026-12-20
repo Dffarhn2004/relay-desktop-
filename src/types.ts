@@ -11,7 +11,8 @@ export type QueueStatus =
   | "blocked"
   | "running"
   | "done"
-  | "paused";
+  | "paused"
+  | "waiting";
 
 export interface Project {
   id: string;
@@ -43,6 +44,7 @@ export interface QueueItem {
   updatedAt?: number | string;
   approvedAt?: number | string | null;
   requiresApproval?: boolean;
+  reviewBatchMember?: boolean;
 }
 
 export interface ProviderStatus {

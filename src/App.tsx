@@ -116,6 +116,7 @@ const statusLabels: Record<string, string> = {
   cancelled: "Cancelled",
   blocked: "Blocked",
   paused: "Paused",
+  waiting: "Waiting on previous step",
 };
 
 const reviewPrompts: Array<{
@@ -196,6 +197,9 @@ function App() {
   const [runSessions, setRunSessions] = useState<Record<string, AgentRunSession>>({});
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [startingRunItemId, setStartingRunItemId] = useState<string | null>(null);
+  const continueReviewBatchRef = useRef<(itemId: string) => Promise<void>>(async () => undefined);
+  const advancingReviewBatchItems = useRef(new Set<string>());
+  const resumeReviewBatchesRef = useRef<(projectId: string) => Promise<void>>(async () => undefined);
   const [respondingPermissionIds, setRespondingPermissionIds] = useState<string[]>([]);
   const [resolvedPermissionIds, setResolvedPermissionIds] = useState<string[]>([]);
   const pendingAgentEvents = useRef(new Map<string, AgentEvent[]>());
@@ -380,6 +384,7 @@ function App() {
         setFigcraftRoots(roots);
         setFigcraft(figcraftStatus);
         setQueuePaused(paused);
+        if (!paused) void resumeReviewBatchesRef.current(projectId);
         const availableFiles = new Set(flattenFiles(tree).filter((entry) => entry.kind === "file").map((entry) => entry.path));
         const savedLayout = readEditorLayout(projectId);
         const restorePaths = savedLayout.openTabs.filter((path) => availableFiles.has(path)).slice(0, 40);
@@ -479,6 +484,9 @@ function App() {
               : item,
           ),
         );
+        if (event.kind === "complete") {
+          void continueReviewBatchRef.current(event.itemId);
+        }
       }
     })
       .then((cleanup) => {
@@ -735,31 +743,23 @@ function App() {
       setBusy(true);
       setError(null);
       const implementationTitle = prompt.trim().split(/\s+/).slice(0, 7).join(" ") || "Implementation task";
-      const first = await invoke<QueueItem>("enqueue_prompt", {
+      const generated = await invoke<QueueItem[]>("enqueue_review_batch", {
         projectId: activeProject.id,
-        title: implementationTitle.length > 52 ? implementationTitle.slice(0, 49) + "…" : implementationTitle,
-        prompt: prompt.trim(),
-        kind: "implementation",
+        implementationTitle: implementationTitle.length > 52 ? implementationTitle.slice(0, 49) + "…" : implementationTitle,
+        implementationPrompt: prompt.trim(),
         provider,
-        mode: agentMode,
+        reviewPrompts: reviewPrompts.map((review) => ({
+          kind: review.kind,
+          title: review.label + " · " + (implementationTitle.slice(0, 32) || "changes"),
+          prompt: review.prompt,
+        })),
       });
-      const generated: QueueItem[] = [first];
-      for (const review of reviewPrompts) {
-        generated.push(
-          await invoke<QueueItem>("enqueue_prompt", {
-            projectId: activeProject.id,
-            title: review.label + " · " + (implementationTitle.slice(0, 32) || "changes"),
-            prompt: review.prompt,
-            kind: review.kind,
-            provider,
-            mode: "ask",
-          }),
-        );
-      }
+      const [first, ...reviews] = generated;
+      if (!first || reviews.length !== 3) throw new Error("Relay did not create the complete review batch.");
       setQueue((items) => [...items, ...generated]);
       setSelectedQueueItemId(first.id);
       setPrompt("");
-      setNotice("Implementation and three read-only review prompts were stacked in order.");
+      setNotice("Implementation and three read-only reviews were stacked. Reviews run in order after the implementation succeeds.");
     } catch (value) {
       reportError(value);
       await refreshQueue(activeProject);
@@ -768,8 +768,8 @@ function App() {
     }
   };
 
-  const startAgentRun = async (item: QueueItem) => {
-    if (activeRunId || startingRunItemId) {
+  const startAgentRun = async (item: QueueItem, autoAdvance = false) => {
+    if (!autoAdvance && (activeRunId || startingRunItemId)) {
       setError("Another agent task is still running. Let it finish or stop it before starting another.");
       return;
     }
@@ -812,12 +812,48 @@ function App() {
         ),
       );
       setNotice("Started " + (item.title || "queued task") + ".");
+      if (terminalEvent?.kind === "complete") {
+        void continueReviewBatchRef.current(item.id);
+      }
     } catch (value) {
       reportError(value);
     } finally {
       setStartingRunItemId(null);
     }
   };
+
+  const continueReviewBatch = async (completedItemId: string) => {
+    if (advancingReviewBatchItems.current.has(completedItemId)) return;
+    advancingReviewBatchItems.current.add(completedItemId);
+    try {
+      const next = await invoke<QueueItem | null>("complete_review_batch_item", { itemId: completedItemId });
+      if (!next) return;
+      setQueue((items) => items.map((item) => (item.id === next.id ? next : item)));
+      await startAgentRun(next, true);
+    } catch (value) {
+      reportError(value);
+    } finally {
+      advancingReviewBatchItems.current.delete(completedItemId);
+    }
+  };
+  continueReviewBatchRef.current = continueReviewBatch;
+
+  const resumeReviewBatches = async (projectId: string) => {
+    const key = "project:" + projectId;
+    if (advancingReviewBatchItems.current.has(key)) return;
+    advancingReviewBatchItems.current.add(key);
+    try {
+      const next = await invoke<QueueItem | null>("resume_review_batches", { projectId });
+      if (!next) return;
+      setQueue((items) => items.map((item) => (item.id === next.id ? next : item)));
+      await startAgentRun(next, true);
+    } catch (value) {
+      reportError(value);
+    } finally {
+      advancingReviewBatchItems.current.delete(key);
+    }
+  };
+  resumeReviewBatchesRef.current = resumeReviewBatches;
 
   const runQueueItem = async (item: QueueItem) => {
     if (activeRunId || startingRunItemId) {
@@ -974,6 +1010,9 @@ function App() {
       });
       setQueue(items);
       setQueuePaused(paused);
+      if (!paused) {
+        void resumeReviewBatchesRef.current(activeProject.id);
+      }
       setNotice(
         paused
           ? activeRunId
@@ -991,6 +1030,7 @@ function App() {
 
   const moveQueueItem = async (item: QueueItem, direction: -1 | 1) => {
     if (!activeProject) return;
+    if (item.reviewBatchMember) return;
     const currentIndex = queue.findIndex((entry) => entry.id === item.id);
     const nextIndex = currentIndex + direction;
     if (currentIndex < 0 || nextIndex < 0 || nextIndex >= queue.length) return;
@@ -1020,7 +1060,8 @@ function App() {
   const retryQueueItem = async (item: QueueItem) => {
     try {
       const retried = await invoke<QueueItem>("retry_queue_item", { itemId: item.id });
-      setQueue((items) => [...items, retried]);
+      if (activeProject) await refreshQueue(activeProject);
+      else setQueue((items) => [...items, retried]);
       setSelectedQueueItemId(retried.id);
       setNotice("A fresh queued copy was added.");
       setError(null);
@@ -2476,6 +2517,7 @@ function QueuePanel({
   const [promptExpanded, setPromptExpanded] = useState(false);
   const runInProgress = !!activeRunId || !!startingRunItemId;
   const hasRunnableItem = items.some((item) => ["queued", "approved", "ready", "awaiting_approval"].includes(item.status));
+  const waitingCount = items.filter((item) => item.status === "waiting").length;
   const selectedStarting = selectedItem?.id === startingRunItemId;
   const footerDisabled = !hasRunnableItem || runInProgress || queuePaused || queuePauseBusy;
   const footerLabel = selectedStarting
@@ -2486,7 +2528,9 @@ function QueuePanel({
         ? "A task is running"
         : hasRunnableItem
           ? "Run next task"
-          : "Queue is clear";
+          : waitingCount > 0
+            ? "Waiting for previous step"
+            : "Queue is clear";
   return (
     <aside className="queue-pane">
       <div className="queue-header">
@@ -2517,7 +2561,7 @@ function QueuePanel({
       {items.length > 0 && (
         <div className="queue-progress">
           <span className="queue-progress-track"><span style={{ width: queueReadyPercent(items) + "%" }} /></span>
-          <small>{queuePaused ? "Paused" : items.filter((item) => item.status === "ready" || item.status === "approved").length + " approved · " + items.filter((item) => item.status === "queued").length + " queued"}</small>
+          <small>{queuePaused ? "Paused" : items.filter((item) => item.status === "ready" || item.status === "approved").length + " approved · " + items.filter((item) => item.status === "queued").length + " queued" + (waitingCount ? " · " + waitingCount + " waiting" : "")}</small>
         </div>
       )}
 
@@ -2547,8 +2591,8 @@ function QueuePanel({
               </button>
               {selectedItem?.id === item.id && (
                 <div className="queue-item-actions">
-                  <button onClick={() => onMove(item, -1)} disabled={index === 0 || item.status !== "queued"} title="Move earlier"><ArrowUp size={12} /></button>
-                  <button onClick={() => onMove(item, 1)} disabled={index === items.length - 1 || item.status !== "queued"} title="Move later"><ArrowDown size={12} /></button>
+                  <button onClick={() => onMove(item, -1)} disabled={index === 0 || item.status !== "queued" || item.reviewBatchMember} title={item.reviewBatchMember ? "Generated review batch order is fixed" : "Move earlier"}><ArrowUp size={12} /></button>
+                  <button onClick={() => onMove(item, 1)} disabled={index === items.length - 1 || item.status !== "queued" || item.reviewBatchMember} title={item.reviewBatchMember ? "Generated review batch order is fixed" : "Move later"}><ArrowDown size={12} /></button>
                   <button onClick={() => onEdit(item)} disabled={item.status !== "queued"} title="Edit prompt"><SquarePen size={12} /></button>
                   {item.mode === "agent" ? (
                     item.status === "queued" || item.status === "awaiting_approval" || item.status === "approved" || item.status === "ready" ? (
@@ -2579,7 +2623,7 @@ function QueuePanel({
                   ) : (
                     <button className="queue-run-action" disabled><LockKeyhole size={12} /> {statusLabels[item.status] ?? item.status}</button>
                   )}
-                  {item.status === "queued" && (
+                  {(item.status === "queued" || item.status === "waiting") && (
                     <button className="queue-delete-action" onClick={() => onCancel(item)} title="Cancel queued prompt"><X size={12} /></button>
                   )}
                   <button className="queue-delete-action" onClick={() => onDelete(item)} disabled={item.status === "running"} title="Remove from queue">

@@ -59,6 +59,7 @@ pub struct QueueItem {
     pub approved_at: Option<String>,
     pub requires_approval: bool,
     pub position: i64,
+    pub review_batch_member: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

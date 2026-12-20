@@ -24,7 +24,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::projects::git_diff_for_agent;
-use crate::queue::{claim_agent_run, finish_agent_run, AgentRunContext};
+use crate::queue::{claim_agent_run, finish_agent_run, review_snapshot_for_item, AgentRunContext};
 use crate::security::contains_high_confidence_secret;
 use crate::state::AppState;
 
@@ -560,7 +560,11 @@ async fn execute_provider_run(
     let item_id = context.item.id.clone();
     let provider = provider_agent(&context.item.provider)?;
     let diff = if matches!(context.item.kind.as_str(), "code_review" | "ui_review" | "security_review") {
-        Some(git_diff_for_agent(&app.state::<AppState>(), &context.item.project_id)?)
+        let state = app.state::<AppState>();
+        Some(match review_snapshot_for_item(&state, &item_id)? {
+            Some(snapshot) => snapshot,
+            None => git_diff_for_agent(&state, &context.item.project_id)?,
+        })
     } else {
         None
     };
@@ -742,12 +746,12 @@ async fn finish_run(app: AppHandle, run_id: &str, item_id: &str, result: Result<
         Err(error) => ("blocked", "error", "error", Some(error)),
     };
     let finish_error = finish_agent_run(&state, item_id, queue_status).err();
+    runs().lock().await.remove(run_id);
     if let Some(error) = finish_error {
         emit_simple(&app, run_id, item_id, "error", Some(error), Some("error"));
     } else {
         emit_simple(&app, run_id, item_id, event_kind, message, Some(event_state));
     }
-    runs().lock().await.remove(run_id);
 }
 
 #[tauri::command]
@@ -756,10 +760,14 @@ pub async fn start_agent_run(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AgentRun, String> {
+    let mut active_runs = runs().lock().await;
+    if !active_runs.is_empty() {
+        return Err("Another provider task is still running. Wait for it to finish before starting the next task".into());
+    }
     let context = claim_agent_run(&state, &item_id)?;
     let run_id = Uuid::new_v4().to_string();
     let (cancel, cancel_rx) = watch::channel(false);
-    runs().lock().await.insert(
+    active_runs.insert(
         run_id.clone(),
         RunControl {
             cancel,
@@ -768,6 +776,7 @@ pub async fn start_agent_run(
             permissions: HashMap::new(),
         },
     );
+    drop(active_runs);
     let result_run = AgentRun {
         run_id: run_id.clone(),
         // ACP assigns its session ID after provider startup. The UI does not use
