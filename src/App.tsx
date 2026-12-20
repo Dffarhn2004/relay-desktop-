@@ -703,7 +703,7 @@ function App() {
         : selected);
       const tree = await invoke<FileEntry[]>("read_project_tree", { projectId, maxDepth: 4 });
       if (currentGeneration === projectGeneration.current) setFileTree(buildFileTree(tree));
-      setNotice("Project item moved to the Windows Recycle Bin.");
+      setNotice("Project item removed. Windows may show a warning if it cannot be sent to the Recycle Bin.");
       setError(null);
       return true;
     } catch (value) {
@@ -1974,7 +1974,7 @@ function CommandPalette({
               {command.shortcut && <kbd>{command.shortcut}</kbd>}
             </button>
           )) : <div className="palette-empty">No commands match this search.</div>)}
-          {mode === "help" && (filteredShortcuts.length ? filteredShortcuts.map((item, index) => (
+          {mode === "help" && (filteredShortcuts.length ? filteredShortcuts.map((item) => (
             <div className="palette-shortcut-row" key={item.keys + item.label}>
               <span>{item.label}</span><kbd>{item.keys}</kbd>
             </div>

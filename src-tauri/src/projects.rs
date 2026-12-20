@@ -223,6 +223,21 @@ fn collect_tree(
     Ok(())
 }
 
+fn is_reserved_windows_device_name(name: &str) -> bool {
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(|character| character == ' ' || character == '.')
+        .to_ascii_uppercase();
+    matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            base.strip_prefix(prefix).is_some_and(|suffix| {
+                matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+            })
+        })
+}
+
 fn validate_project_item_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.trim() != name || name == "." || name == ".." {
         return Err("Enter a valid file or folder name".into());
@@ -236,8 +251,9 @@ fn validate_project_item_name(name: &str) -> Result<(), String> {
         })
         || name.ends_with('.')
         || name.ends_with(' ')
+        || is_reserved_windows_device_name(name)
     {
-        return Err("The name contains a character or ending Windows does not allow".into());
+        return Err("The name contains a character or ending Windows does not allow, or is reserved".into());
     }
     Ok(())
 }
@@ -367,6 +383,18 @@ pub fn delete_project_path(
         // sends the item to the Recycle Bin; WANTNUKEWARNING surfaces Windows'
         // warning if recycling is unavailable instead of silently hiding that fallback.
         let mut source_wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+        let extended_prefix = [92u16, 92, 63, 92];
+        let extended_unc_prefix = [92u16, 92, 63, 92, 85, 78, 67, 92];
+        if source_wide.starts_with(&extended_unc_prefix) {
+            let mut normalized = vec![92u16, 92];
+            normalized.extend_from_slice(&source_wide[extended_unc_prefix.len()..]);
+            source_wide = normalized;
+        } else if source_wide.starts_with(&extended_prefix) {
+            source_wide = source_wide[extended_prefix.len()..].to_vec();
+        }
+        if source_wide.len() >= 260 {
+            return Err("This path is longer than the Windows Recycle Bin shell API supports. Shorten the project path and try again.".into());
+        }
         source_wide.extend([0, 0]);
         let mut operation: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
         operation.wFunc = FO_DELETE;
@@ -1271,6 +1299,8 @@ mod tests {
         assert!(validate_project_item_name("src\\main.rs").is_err());
         assert!(validate_project_item_name("bad:name").is_err());
         assert!(validate_project_item_name("trailing.").is_err());
+        assert!(validate_project_item_name("CON.txt").is_err());
+        assert!(validate_project_item_name("COM¹").is_err());
     }
 
     #[test]
