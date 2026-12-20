@@ -161,6 +161,16 @@ pub(crate) fn claim_agent_run(
     if paused {
         return Err("Resume this project's queue before starting another task".into());
     }
+    let already_retried: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_retry_links WHERE previous_item_id = ?1)",
+            [item_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Could not check queue retry state: {error}"))?;
+    if already_retried {
+        return Err("This task has already been replaced by a retry".into());
+    }
     if REVIEW_KINDS.contains(&item.kind.as_str()) {
         validate_batch_review_can_start(&tx, item_id)?;
     }
@@ -886,34 +896,45 @@ pub fn set_queue_paused(
 
 #[tauri::command]
 pub fn retry_queue_item(item_id: String, state: State<'_, AppState>) -> Result<QueueItem, String> {
-    let previous = queue_item_by_id(&state, &item_id)?;
-    if !matches!(previous.status.as_str(), "blocked" | "done" | "cancelled" | "approved") {
-        return Err("Only blocked or finished prompts can be retried".into());
-    }
-    let previous_id = previous.id.clone();
-    let previous_kind = previous.kind.clone();
-    let timestamp = now();
-    let mut retry = QueueItem {
-        id: Uuid::new_v4().to_string(),
-        project_id: previous.project_id.clone(),
-        title: previous.title,
-        prompt: previous.prompt,
-        kind: previous_kind.clone(),
-        provider: previous.provider,
-        mode: previous.mode,
-        status: "queued".into(),
-        created_at: timestamp.clone(),
-        updated_at: timestamp,
-        approved_at: None,
-        requires_approval: previous.requires_approval,
-        position: 0,
-        review_batch_member: previous.review_batch_member,
-    };
     let mut db = state.lock_db()?;
     let tx = db
         .transaction()
         .map_err(|error| format!("Could not start queue retry: {error}"))?;
-    let pause_key = queue_pause_key(&retry.project_id);
+    let previous = tx
+        .query_row(
+            "SELECT id, project_id, title, prompt, kind, provider, mode, status, created_at, updated_at, approved_at, position, EXISTS(SELECT 1 FROM review_batches rb WHERE rb.implementation_item_id = queue_items.id) OR EXISTS(SELECT 1 FROM review_batch_items rbi WHERE rbi.queue_item_id = queue_items.id) FROM queue_items WHERE id = ?1",
+            [&item_id],
+            queue_item_from_row,
+        )
+        .optional()
+        .map_err(|error| format!("Could not read queue item for retry: {error}"))?
+        .ok_or_else(|| "Queue item was not found".to_string())?;
+    if !matches!(previous.status.as_str(), "blocked" | "done" | "cancelled" | "approved") {
+        return Err("Only blocked or finished prompts can be retried".into());
+    }
+    let already_retried: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_retry_links WHERE previous_item_id = ?1)",
+            [&item_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Could not check queue retry state: {error}"))?;
+    if already_retried {
+        return Err("A retry is already queued for this task".into());
+    }
+    let active_review: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM review_batches rb JOIN review_batch_items rbi ON rbi.batch_id = rb.id JOIN queue_items active_review ON active_review.id = rbi.queue_item_id WHERE active_review.status = 'running' AND (rb.implementation_item_id = ?1 OR rb.id IN (SELECT batch_id FROM review_batch_items WHERE queue_item_id = ?1)))",
+            [&item_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("Could not check active review tasks: {error}"))?;
+    if active_review {
+        return Err("Wait for the linked review task to finish before retrying this batch item".into());
+    }
+    let previous_id = previous.id.clone();
+    let previous_kind = previous.kind.clone();
+    let pause_key = queue_pause_key(&previous.project_id);
     let paused = tx
         .query_row(
             "SELECT value FROM app_settings WHERE key = ?1",
@@ -924,21 +945,23 @@ pub fn retry_queue_item(item_id: String, state: State<'_, AppState>) -> Result<Q
         .map_err(|error| format!("Could not read queue pause state: {error}"))?
         .as_deref()
         == Some("true");
-    if paused {
-        retry.status = "paused".into();
-    }
-    if previous_kind == "implementation" {
-        let active_review: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM review_batches rb JOIN review_batch_items rbi ON rbi.batch_id = rb.id JOIN queue_items review_item ON review_item.id = rbi.queue_item_id WHERE rb.implementation_item_id = ?1 AND review_item.status = 'running')",
-                [&previous_id],
-                |row| row.get(0),
-            )
-            .map_err(|error| format!("Could not check active review tasks: {error}"))?;
-        if active_review {
-            return Err("Wait for the linked review task to finish before retrying its implementation".into());
-        }
-    }
+    let timestamp = now();
+    let mut retry = QueueItem {
+        id: Uuid::new_v4().to_string(),
+        project_id: previous.project_id.clone(),
+        title: previous.title.clone(),
+        prompt: previous.prompt.clone(),
+        kind: previous_kind.clone(),
+        provider: previous.provider.clone(),
+        mode: previous.mode.clone(),
+        status: if paused { "paused" } else { "queued" }.into(),
+        created_at: timestamp.clone(),
+        updated_at: timestamp.clone(),
+        approved_at: None,
+        requires_approval: previous.requires_approval,
+        position: 0,
+        review_batch_member: previous.review_batch_member,
+    };
     let batch_insert_position: Option<i64> = if previous_kind == "implementation" {
         tx.query_row(
             "SELECT MIN(review_item.position) FROM review_batches rb JOIN review_batch_items rbi ON rbi.batch_id = rb.id JOIN queue_items review_item ON review_item.id = rbi.queue_item_id WHERE rb.implementation_item_id = ?1",
@@ -946,7 +969,7 @@ pub fn retry_queue_item(item_id: String, state: State<'_, AppState>) -> Result<Q
             |row| row.get(0),
         )
         .map_err(|error| format!("Could not determine review batch position: {error}"))?
-    } else if REVIEW_KINDS.contains(&previous_kind.as_str()) {
+    } else if previous.review_batch_member && REVIEW_KINDS.contains(&previous_kind.as_str()) {
         Some(previous.position + 1)
     } else {
         None
@@ -983,6 +1006,11 @@ pub fn retry_queue_item(item_id: String, state: State<'_, AppState>) -> Result<Q
         ],
     )
     .map_err(|error| format!("Could not retry queue item: {error}"))?;
+    tx.execute(
+        "INSERT INTO queue_retry_links(previous_item_id, retry_item_id, created_at) VALUES (?1, ?2, ?3)",
+        params![previous_id, retry.id, timestamp],
+    )
+    .map_err(|error| format!("Could not record queue retry: {error}"))?;
     if previous_kind == "implementation" {
         tx.execute(
             "UPDATE review_batches SET implementation_item_id = ?1, diff_snapshot = NULL WHERE implementation_item_id = ?2",

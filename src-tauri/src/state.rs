@@ -65,6 +65,11 @@ impl AppState {
                     review_position INTEGER NOT NULL,
                     PRIMARY KEY(batch_id, queue_item_id)
                  );
+                 CREATE TABLE IF NOT EXISTS queue_retry_links (
+                    previous_item_id TEXT PRIMARY KEY NOT NULL REFERENCES queue_items(id) ON DELETE CASCADE,
+                    retry_item_id TEXT NOT NULL UNIQUE REFERENCES queue_items(id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL
+                 );
                  CREATE INDEX IF NOT EXISTS queue_items_project_created
                     ON queue_items(project_id, created_at);
                  CREATE TABLE IF NOT EXISTS figcraft_roots (
