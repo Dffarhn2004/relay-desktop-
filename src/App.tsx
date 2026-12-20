@@ -608,11 +608,10 @@ function App() {
         projectId,
         relativePath: path,
       });
-      if (isCancelled() || currentProjectGeneration !== projectGeneration.current || currentPathMutationVersion !== filePathMutationVersion.current) return false;
+      if (isCancelled() || currentProjectGeneration !== projectGeneration.current || currentPathMutationVersion !== filePathMutationVersion.current || selectionRequestId !== fileSelectionRequest.current) return false;
       setOpenTabs((current) => current.includes(path) ? current : [...current, path]);
       setFileContents((current) => ({ ...current, [path]: content }));
       setSavedFileContents((current) => ({ ...current, [path]: content }));
-      if (selectionRequestId !== fileSelectionRequest.current) return false;
       setSelectedFile(path);
       return true;
     } catch (value) {
