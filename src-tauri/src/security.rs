@@ -331,7 +331,7 @@ mod tests {
 
     impl TempProject {
         fn new() -> Self {
-            let path = env::temp_dir().join(format!("relay-security-{}", uuid::Uuid::new_v4()));
+            let path = std::env::temp_dir().join(format!("relay-security-{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&path).expect("create temporary test project");
             Self(fs::canonicalize(path).expect("canonicalize temporary test project"))
         }
