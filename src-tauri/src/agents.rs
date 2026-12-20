@@ -640,7 +640,7 @@ async fn execute_provider_run(
                     ));
                 }
             };
-            let mut session = setup.session;
+            let mut session = setup;
             let session_id = session.session_id().to_string();
             if *cancel.borrow() {
                 return Ok(("Cancelled".to_string(), true));
