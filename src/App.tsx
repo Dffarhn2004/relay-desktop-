@@ -226,6 +226,7 @@ function App() {
   const [paletteQuery, setPaletteQuery] = useState("");
   const [editorFocusRequest, setEditorFocusRequest] = useState(0);
   const paletteReturnFocusRef = useRef<HTMLElement | null>(null);
+  const skipPaletteFocusRestoreRef = useRef(false);
   const [projectTransitioning, setProjectTransitioning] = useState(false);
   const projectTransitioningRef = useRef(false);
   const [editorLayoutReadyProjectId, setEditorLayoutReadyProjectId] = useState<string | null>(null);
@@ -589,15 +590,15 @@ function App() {
     }
   };
 
-  const openFile = async (path: string) => {
-    if (!activeProject || projectTransitioningRef.current || filePathMutationInFlight.current > 0 || editorLayoutReadyProjectId !== activeProject.id) return;
+  const openFile = async (path: string): Promise<boolean> => {
+    if (!activeProject || projectTransitioningRef.current || filePathMutationInFlight.current > 0 || editorLayoutReadyProjectId !== activeProject.id) return false;
     const projectId = activeProject.id;
     const currentProjectGeneration = projectGeneration.current;
     const currentPathMutationVersion = filePathMutationVersion.current;
     const selectionRequestId = ++fileSelectionRequest.current;
     if (openTabs.includes(path)) {
       setSelectedFile(path);
-      return;
+      return true;
     }
     try {
       setError(null);
@@ -605,13 +606,15 @@ function App() {
         projectId,
         relativePath: path,
       });
-      if (currentProjectGeneration !== projectGeneration.current || currentPathMutationVersion !== filePathMutationVersion.current) return;
+      if (currentProjectGeneration !== projectGeneration.current || currentPathMutationVersion !== filePathMutationVersion.current) return false;
       setOpenTabs((current) => current.includes(path) ? current : [...current, path]);
       setFileContents((current) => ({ ...current, [path]: content }));
       setSavedFileContents((current) => ({ ...current, [path]: content }));
       if (selectionRequestId === fileSelectionRequest.current) setSelectedFile(path);
+      return true;
     } catch (value) {
       if (currentProjectGeneration === projectGeneration.current && selectionRequestId === fileSelectionRequest.current) reportError(value);
+      return false;
     }
   };
 
@@ -1373,8 +1376,10 @@ function App() {
 
   const closePalette = useCallback(() => {
     const returnFocus = paletteReturnFocusRef.current;
+    const shouldRestoreFocus = !skipPaletteFocusRestoreRef.current;
+    skipPaletteFocusRestoreRef.current = false;
     setPaletteMode(null);
-    window.requestAnimationFrame(() => returnFocus?.focus());
+    if (shouldRestoreFocus) window.requestAnimationFrame(() => returnFocus?.focus());
   }, []);
 
   const paletteCommands: PaletteCommand[] = [
@@ -1387,8 +1392,8 @@ function App() {
     { label: "Show Explorer", detail: "Browse project files", shortcut: "", run: () => { setActivity("explorer"); setSidePanelOpen(true); } },
     { label: "Show Search", detail: "Search text in the active project", shortcut: "", run: () => { setActivity("search"); setSidePanelOpen(true); } },
     { label: "Show Git", detail: "Review local changes", shortcut: "", run: () => { setActivity("git"); setSidePanelOpen(true); } },
-    { label: "Show project memory", detail: "Open the active project Markdown memory", shortcut: "", run: () => openMemory("project") },
-    { label: "Show global memory", detail: "Open global Markdown memory", shortcut: "", run: () => openMemory("global") },
+    { label: "Show project memory", detail: "Open the active project Markdown memory", shortcut: "", run: () => { skipPaletteFocusRestoreRef.current = true; openMemory("project"); } },
+    { label: "Show global memory", detail: "Open global Markdown memory", shortcut: "", run: () => { skipPaletteFocusRestoreRef.current = true; openMemory("global"); } },
     { label: queuePaused ? "Resume prompt queue" : "Pause prompt queue", detail: "Pause or resume queued work", shortcut: "", run: () => void toggleQueuePause() },
     { label: "Show keyboard shortcuts", detail: "View the Windows shortcut reference", shortcut: "", dismiss: false, run: () => openPalette("help") },
   ];
@@ -1424,17 +1429,17 @@ function App() {
         setWorkspace((["hybrid", "chat", "ide", "design"] as WorkspaceMode[])[Number(event.key) - 1]);
         return;
       }
-      if (event.ctrlKey && key === "s" && target?.closest(".editor-pane")) {
+      if (event.ctrlKey && key === "s" && target?.closest(".editor-pane") && !target.closest(".terminal-panel")) {
         event.preventDefault();
         void saveFile();
         return;
       }
-      if (event.ctrlKey && key === "w" && target?.closest(".editor-pane")) {
+      if (event.ctrlKey && key === "w" && target?.closest(".editor-pane") && !target.closest(".terminal-panel")) {
         event.preventDefault();
         if (selectedFile) closeFile(selectedFile);
         return;
       }
-      if (event.ctrlKey && event.key === "Tab" && target?.closest(".editor-pane")) {
+      if (event.ctrlKey && event.key === "Tab" && target?.closest(".editor-pane") && !target.closest(".terminal-panel")) {
         event.preventDefault();
         if (openTabs.length > 1 && selectedFile) {
           const index = openTabs.indexOf(selectedFile);
@@ -1820,12 +1825,15 @@ function App() {
           files={flattenFiles(fileTree).filter((entry) => entry.kind === "file")}
           onQueryChange={setPaletteQuery}
           onClose={closePalette}
-          onOpenFile={(path) => {
+          onOpenFile={async (path) => {
+            const opened = await openFile(path);
+            if (!opened) return false;
             if (workspace === "chat" || workspace === "design") setWorkspace("hybrid");
             setActivity("explorer");
             setSidePanelOpen(true);
             setEditorFocusRequest((request) => request + 1);
-            void openFile(path);
+            skipPaletteFocusRestoreRef.current = true;
+            return true;
           }}
         />
       )}
@@ -1865,10 +1873,11 @@ function CommandPalette({
   files: FileEntry[];
   onQueryChange: (query: string) => void;
   onClose: () => void;
-  onOpenFile: (path: string) => void;
+  onOpenFile: (path: string) => boolean | void | Promise<boolean | void>;
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [selectionError, setSelectionError] = useState<string | null>(null);
   const queryText = query.trim().toLowerCase();
   const filteredFiles = useMemo(
     () => files.filter((file) => (file.name + " " + file.path).toLowerCase().includes(queryText)),
@@ -1911,14 +1920,24 @@ function CommandPalette({
 
   useEffect(() => {
     setActiveIndex(0);
+    setSelectionError(null);
   }, [query]);
 
-  const choose = (index: number) => {
+  const choose = async (index: number) => {
     if (mode === "files") {
       const file = filteredFiles[index];
       if (file) {
-        onOpenFile(file.path);
-        onClose();
+        try {
+          const opened = await onOpenFile(file.path);
+          if (opened === false) {
+            setSelectionError("The file is not ready to open yet. Wait for project loading or the current file operation, then try again.");
+            return;
+          }
+          setSelectionError(null);
+          onClose();
+        } catch {
+          setSelectionError("Could not open this file. Resolve the workbench error, then try again.");
+        }
       }
       return;
     }
@@ -1944,7 +1963,7 @@ function CommandPalette({
       setActiveIndex((index) => Math.max(index - 1, 0));
     } else if (event.key === "Enter" && mode !== "help") {
       event.preventDefault();
-      choose(activeIndex);
+      void choose(activeIndex);
     }
   };
 
@@ -1976,7 +1995,7 @@ function CommandPalette({
               key={file.path}
               className={index === activeIndex ? "palette-result active" : "palette-result"}
               onMouseEnter={() => setActiveIndex(index)}
-              onClick={() => choose(index)}
+              onClick={() => void choose(index)}
             >
               <FileCode2 size={14} />
               <span className="palette-result-copy"><strong>{file.name}</strong><small>{file.path}</small></span>
@@ -1989,7 +2008,7 @@ function CommandPalette({
               key={command.label}
               className={index === activeIndex ? "palette-result active" : "palette-result"}
               onMouseEnter={() => setActiveIndex(index)}
-              onClick={() => choose(index)}
+              onClick={() => void choose(index)}
             >
               <Command size={14} />
               <span className="palette-result-copy"><strong>{command.label}</strong><small>{command.detail}</small></span>
@@ -2001,6 +2020,7 @@ function CommandPalette({
               <span>{item.label}</span><kbd>{item.keys}</kbd>
             </div>
           )) : <div className="palette-empty">No shortcuts match this search.</div>)}
+          {selectionError && <div className="palette-error" role="status" aria-live="polite">{selectionError}</div>}
         </div>
         <div className="palette-footer">
           <span><kbd>↑</kbd><kbd>↓</kbd> navigate</span>
@@ -3743,6 +3763,7 @@ function MemoryDialog({
           onChange={(event) => onChange(event.target.value)}
           placeholder={"# Preferences\n\nAdd coding preferences, project conventions, or decisions you want agents to use."}
           rows={13}
+          autoFocus
         />
         <div className="memory-context-preview">
           <div><ShieldCheck size={13} /><strong>Context control</strong></div>
