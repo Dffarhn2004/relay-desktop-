@@ -1,7 +1,7 @@
 export type WorkspaceMode = "hybrid" | "chat" | "ide" | "design";
 export type AgentMode = "ask" | "plan" | "agent";
 export type ProviderId = "codex" | "claude" | "cursor";
-export type QueueKind = "implementation" | "code_review" | "ui_review" | "security_review" | "custom";
+export type QueueKind = "implementation" | "code_review" | "ui_review" | "security_review" | "design" | "custom";
 export type QueueStatus =
   | "queued"
   | "awaiting_approval"

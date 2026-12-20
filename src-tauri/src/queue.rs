@@ -15,6 +15,7 @@ const TASK_KINDS: &[&str] = &[
     "code_review",
     "ui_review",
     "security_review",
+    "design",
     "custom",
 ];
 const PROVIDERS: &[&str] = &["codex", "claude", "cursor"];

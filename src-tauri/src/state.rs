@@ -108,6 +108,13 @@ impl AppState {
                 .map_err(|error| format!("Could not update Relay database: {error}"))?;
         }
 
+        connection
+            .execute(
+                "UPDATE queue_items SET kind = 'design' WHERE kind = 'custom' AND title LIKE 'Design ·%'",
+                [],
+            )
+            .map_err(|error| format!("Could not migrate FigCraft Design tasks: {error}"))?;
+
         Ok(Self {
             db: Mutex::new(connection),
             data_dir,

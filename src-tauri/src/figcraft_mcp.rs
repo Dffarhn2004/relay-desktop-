@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rmcp::model::CallToolRequestParams;
@@ -20,6 +20,7 @@ use rusqlite::OptionalExtension;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tauri::State;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::timeout;
@@ -194,6 +195,7 @@ fn command_for_figcraft(executable: &Path, roots: &ScopedRoots) -> Command {
     let mut command = Command::new(executable);
     command
         .arg("mcp")
+        .arg("--headless")
         .arg("--automation-read-root")
         .arg(&roots.read_root)
         .arg("--automation-write-root")
@@ -244,16 +246,69 @@ async fn start_session(
     executable: &Path,
     roots: &ScopedRoots,
 ) -> Result<RunningService<RoleClient, ()>, String> {
-    let transport = TokioChildProcess::builder(command_for_figcraft(executable, roots))
-        .stderr(Stdio::null())
+    let (transport, stderr) = TokioChildProcess::builder(command_for_figcraft(executable, roots))
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("Could not start FigCraft MCP: {error}"))?
-        .0;
+        .map_err(|error| format!("Could not start FigCraft MCP: {error}"))?;
+    let captured_stderr = Arc::new(AsyncMutex::new(Vec::new()));
+    let stderr_reader = stderr.map(|mut stderr| {
+        let captured = Arc::clone(&captured_stderr);
+        tokio::spawn(async move {
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stderr.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        let mut output = captured.lock().await;
+                        output.extend_from_slice(&chunk[..read]);
+                        if output.len() > 8192 {
+                            let overflow = output.len() - 8192;
+                            output.drain(..overflow);
+                        }
+                    }
+                }
+            }
+        })
+    });
 
-    timeout(HANDSHAKE_TIMEOUT, ().serve(transport))
-        .await
-        .map_err(|_| "FigCraft MCP did not complete its handshake in time".to_string())?
-        .map_err(|error| format!("FigCraft MCP handshake failed: {error}"))
+    match timeout(HANDSHAKE_TIMEOUT, ().serve(transport)).await {
+        Ok(Ok(service)) => Ok(service),
+        Ok(Err(error)) => Err(handshake_error(
+            format!("FigCraft MCP handshake failed: {error}"),
+            captured_stderr,
+            stderr_reader,
+        )
+        .await),
+        Err(_) => Err(handshake_error(
+            "FigCraft MCP did not complete its handshake in time".into(),
+            captured_stderr,
+            stderr_reader,
+        )
+        .await),
+    }
+}
+
+async fn handshake_error(
+    message: String,
+    captured_stderr: Arc<AsyncMutex<Vec<u8>>>,
+    stderr_reader: Option<tokio::task::JoinHandle<()>>,
+) -> String {
+    if let Some(reader) = stderr_reader {
+        let _ = timeout(Duration::from_millis(300), reader).await;
+    }
+    let captured = captured_stderr.lock().await;
+    let diagnostic = String::from_utf8_lossy(&captured);
+    let diagnostic: String = diagnostic
+        .chars()
+        .filter(|character| !character.is_control() || matches!(*character, '\n' | '\t'))
+        .take(2048)
+        .collect();
+    let diagnostic = diagnostic.trim();
+    if diagnostic.is_empty() {
+        message
+    } else {
+        format!("{message}. FigCraft CLI: {diagnostic}")
+    }
 }
 
 fn bounded_text(value: Option<&str>, max_bytes: usize) -> Option<String> {
@@ -364,7 +419,7 @@ pub async fn connect_figcraft(
                 handshake_verified: true,
                 connected: true,
                 tools_available: existing.tools_available,
-                message: "FigCraft MCP is connected for this project's configured roots. Visible-window routing follows FigCraft's agent setting; the closed-app route is headless.".into(),
+                message: "FigCraft MCP is connected in headless mode for this project's configured read and write roots.".into(),
             });
         }
     }
@@ -402,7 +457,7 @@ pub async fn connect_figcraft(
         handshake_verified: true,
         connected: true,
         tools_available,
-        message: "FigCraft MCP handshake and tool discovery succeeded. The project-scoped session is open. Visible-window routing follows FigCraft's agent setting; the closed-app route is headless.".into(),
+        message: "FigCraft MCP handshake and tool discovery succeeded in headless mode with this project's configured roots.".into(),
     })
 }
 
@@ -467,7 +522,7 @@ pub async fn get_figcraft_project_mcp_status(
             handshake_verified: true,
             connected: true,
             tools_available: session.tools_available,
-            message: "FigCraft MCP is connected for this project's configured roots. Visible-window routing follows FigCraft's agent setting; the closed-app route is headless.".into(),
+            message: "FigCraft MCP is connected in headless mode for this project's configured read and write roots.".into(),
         });
     }
     if let Some(mut stale) = sessions.remove(&project_id) {
@@ -530,22 +585,23 @@ fn require_approved_queue_item(
     item_id: &str,
 ) -> Result<(), String> {
     let db = state.lock_db()?;
-    let result: Option<(String, String, Option<String>)> = db
+    let result: Option<(String, String, String, Option<String>)> = db
         .query_row(
-            "SELECT project_id, status, approved_at FROM queue_items WHERE id = ?1",
+            "SELECT project_id, kind, status, approved_at FROM queue_items WHERE id = ?1",
             [item_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
         .map_err(|error| format!("Could not validate queue approval: {error}"))?;
-    let Some((queued_project_id, status, approved_at)) = result else {
+    let Some((queued_project_id, kind, status, approved_at)) = result else {
         return Err("Approve a queue item before calling a FigCraft tool".into());
     };
     if queued_project_id != project_id
+        || kind != "design"
         || !matches!(status.as_str(), "approved" | "running")
         || approved_at.is_none()
     {
-        return Err("FigCraft tool calls require an approved queue item for this project".into());
+        return Err("FigCraft tool calls require an approved Design task for this project".into());
     }
     Ok(())
 }
@@ -600,15 +656,23 @@ pub async fn call_figcraft_mcp_tool(
         return Err("The requested tool is not advertised by this project's FigCraft MCP endpoint".into());
     }
 
-    let response = timeout(
+    let response = match timeout(
         REQUEST_TIMEOUT,
         session
             .client
             .call_tool(CallToolRequestParams::new(tool_name).with_arguments(args)),
     )
     .await
-    .map_err(|_| "FigCraft tool call timed out".to_string())?
-    .map_err(|error| format!("FigCraft tool call failed: {error}"))?;
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => return Err(format!("FigCraft tool call failed: {error}")),
+        Err(_) => {
+            if let Some(mut expired) = sessions.remove(&project_id) {
+                close_client(&mut expired.client).await;
+            }
+            return Err("FigCraft tool call timed out; Relay closed its MCP session. The design operation's outcome is unknown, so inspect FigCraft before retrying.".into());
+        }
+    };
     let result = serde_json::to_value(response)
         .map_err(|error| format!("Could not encode the FigCraft tool result: {error}"))?;
     let result_bytes = serde_json::to_vec(&result)

@@ -102,6 +102,7 @@ const kindLabels: Record<string, string> = {
   code_review: "Code review",
   ui_review: "UI review",
   security_review: "Security review",
+  design: "Design",
   custom: "Custom task",
 };
 
@@ -1068,7 +1069,7 @@ function App() {
       setError("Describe the screen or flow you want to design first.");
       return;
     }
-    void addQueueItem("Design · " + designPrompt.slice(0, 40), designPrompt, "custom", "agent");
+    void addQueueItem("Design · " + designPrompt.slice(0, 40), designPrompt, "design", "agent");
   };
 
   const refreshConnections = async () => {
@@ -2701,11 +2702,11 @@ function DesignWorkspace({
   const [toolArgumentsText, setToolArgumentsText] = useState("{}");
   const [toolArgumentsError, setToolArgumentsError] = useState<string | null>(null);
   const approvedTasks = useMemo(
-    () => queue.filter((item) => item.projectId === project.id && item.title.startsWith("Design ·") && (item.status === "approved" || item.status === "running")),
+    () => queue.filter((item) => item.projectId === project.id && item.kind === "design" && (item.status === "approved" || item.status === "running")),
     [project.id, queue],
   );
   const designTasks = useMemo(
-    () => queue.filter((item) => item.projectId === project.id && item.title.startsWith("Design ·")).slice(-6).reverse(),
+    () => queue.filter((item) => item.projectId === project.id && item.kind === "design").slice(-6).reverse(),
     [project.id, queue],
   );
   const activeApprovedTask = approvedTasks.find((item) => item.id === approvedTaskId) ?? approvedTasks[0];
@@ -2785,7 +2786,7 @@ function DesignWorkspace({
             )}
           </div>
           <div className="design-canvas-footer">
-            <span><LockKeyhole size={12} /> Local FigCraft desktop MCP</span>
+            <span><LockKeyhole size={12} /> Local FigCraft MCP · headless</span>
             <span>Project: {project.name}</span>
           </div>
         </section>
