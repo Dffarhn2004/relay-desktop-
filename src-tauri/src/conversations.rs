@@ -7,9 +7,9 @@ use crate::models::{ConversationMessage, QueueItem};
 use crate::projects::project_for_memory;
 use crate::state::AppState;
 
-const MAX_CONTEXT_MESSAGES: i64 = 20;
+const MAX_CONTEXT_TURNS: i64 = 10;
 const MAX_CONTEXT_BYTES: usize = 48 * 1024;
-const MAX_VISIBLE_MESSAGES: i64 = 200;
+const MAX_VISIBLE_TURNS: i64 = 100;
 
 fn now() -> String {
     Utc::now().to_rfc3339()
@@ -63,40 +63,63 @@ pub(crate) fn begin_turn(
 
     let mut statement = tx
         .prepare(
-            "SELECT message.id, message.project_id, message.provider, message.role, message.source_item_id, message.content, message.created_at, 'done' FROM chat_messages message WHERE message.project_id = ?1 AND message.source_item_id != ?2 AND EXISTS (SELECT 1 FROM chat_messages assistant WHERE assistant.source_item_id = message.source_item_id AND assistant.role = 'assistant') ORDER BY message.rowid DESC LIMIT ?3",
+            "SELECT message.id, message.project_id, message.provider, message.role, message.source_item_id, message.content, message.created_at, 'done' FROM chat_messages message JOIN (SELECT user.source_item_id, user.rowid AS turn_order FROM chat_messages user WHERE user.project_id = ?1 AND user.role = 'user' AND user.source_item_id != ?2 AND EXISTS (SELECT 1 FROM chat_messages assistant WHERE assistant.source_item_id = user.source_item_id AND assistant.role = 'assistant') ORDER BY user.rowid DESC LIMIT ?3) turns ON turns.source_item_id = message.source_item_id ORDER BY turns.turn_order ASC, CASE message.role WHEN 'user' THEN 0 ELSE 1 END ASC",
         )
         .map_err(|error| format!("Could not read recent chat history: {error}"))?;
     let rows = statement
-        .query_map(params![item.project_id, item.id, MAX_CONTEXT_MESSAGES], conversation_message_from_row)
+        .query_map(params![item.project_id, item.id, MAX_CONTEXT_TURNS], conversation_message_from_row)
         .map_err(|error| format!("Could not read recent chat history: {error}"))?;
     let mut history = Vec::new();
     for row in rows {
         history.push(row.map_err(|error| format!("Could not read a chat message: {error}"))?);
     }
     drop(statement);
-    history.reverse();
-
+    let mut turns: Vec<Vec<ConversationMessage>> = Vec::new();
+    for message in history {
+        if turns.last().and_then(|turn| turn.first()).is_some_and(|first| first.item_id == message.item_id) {
+            if let Some(turn) = turns.last_mut() {
+                turn.push(message);
+            }
+        } else {
+            turns.push(vec![message]);
+        }
+    }
     let mut bytes = 0usize;
-    let mut bounded = Vec::new();
-    for mut message in history.into_iter().rev() {
+    let mut bounded_turns = Vec::new();
+    for mut turn in turns.into_iter().rev() {
         let remaining = MAX_CONTEXT_BYTES.saturating_sub(bytes);
         if remaining == 0 {
             break;
         }
-        if message.content.len() > remaining {
-            let mut end = remaining;
-            while !message.content.is_char_boundary(end) {
-                end -= 1;
+        let turn_bytes: usize = turn.iter().map(|message| message.content.len()).sum();
+        if turn_bytes > remaining {
+            let user_bytes = turn
+                .iter()
+                .find(|message| message.role == "user")
+                .map(|message| message.content.len())
+                .unwrap_or(0);
+            if user_bytes > remaining {
+                break;
             }
-            message.content.truncate(end);
-        }
-        bytes += message.content.len();
-        bounded.push(message);
-        if bytes >= MAX_CONTEXT_BYTES {
+            let assistant_remaining = remaining - user_bytes;
+            if let Some(assistant) = turn.iter_mut().find(|message| message.role == "assistant") {
+                if assistant.content.len() > assistant_remaining {
+                    let mut end = assistant_remaining;
+                    while !assistant.content.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    assistant.content.truncate(end);
+                }
+            }
+            bytes += turn.iter().map(|message| message.content.len()).sum::<usize>();
+            bounded_turns.push(turn);
             break;
         }
+        bytes += turn_bytes;
+        bounded_turns.push(turn);
     }
-    bounded.reverse();
+    bounded_turns.reverse();
+    let bounded = bounded_turns.into_iter().flatten().collect();
     tx.commit()
         .map_err(|error| format!("Could not save local chat history: {error}"))?;
     Ok(bounded)
@@ -127,11 +150,11 @@ pub fn list_conversation_messages(
     let db = state.lock_db()?;
     let mut statement = db
         .prepare(
-            "SELECT history.id, history.project_id, history.provider, history.role, history.source_item_id, history.content, history.created_at, CASE WHEN queue_item.id IS NULL AND EXISTS (SELECT 1 FROM chat_messages assistant WHERE assistant.source_item_id = history.source_item_id AND assistant.role = 'assistant') THEN 'done' WHEN queue_item.id IS NULL THEN 'cancelled' ELSE queue_item.status END FROM (SELECT id, project_id, provider, role, source_item_id, content, created_at, rowid FROM chat_messages WHERE project_id = ?1 ORDER BY rowid DESC LIMIT ?2) history LEFT JOIN queue_items queue_item ON queue_item.id = history.source_item_id ORDER BY history.rowid ASC",
+            "SELECT message.id, message.project_id, message.provider, message.role, message.source_item_id, message.content, message.created_at, CASE WHEN queue_item.id IS NULL AND EXISTS (SELECT 1 FROM chat_messages assistant WHERE assistant.source_item_id = message.source_item_id AND assistant.role = 'assistant') THEN 'done' WHEN queue_item.id IS NULL THEN 'cancelled' ELSE queue_item.status END FROM chat_messages message JOIN (SELECT source_item_id, rowid AS turn_order FROM chat_messages WHERE project_id = ?1 AND role = 'user' ORDER BY rowid DESC LIMIT ?2) turns ON turns.source_item_id = message.source_item_id LEFT JOIN queue_items queue_item ON queue_item.id = message.source_item_id ORDER BY turns.turn_order ASC, CASE message.role WHEN 'user' THEN 0 ELSE 1 END ASC",
         )
         .map_err(|error| format!("Could not read chat history: {error}"))?;
     let rows = statement
-        .query_map(params![project_id, MAX_VISIBLE_MESSAGES], conversation_message_from_row)
+        .query_map(params![project_id, MAX_VISIBLE_TURNS], conversation_message_from_row)
         .map_err(|error| format!("Could not read chat history: {error}"))?;
     let mut messages = Vec::new();
     for row in rows {

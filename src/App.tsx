@@ -2187,11 +2187,14 @@ function ChatWorkspace({
 }) {
   const threadRef = useRef<HTMLDivElement | null>(null);
   const [conversationMessages, setConversationMessages] = useState<ConversationMessage[]>([]);
+  const conversationLoadVersion = useRef(0);
   const refreshConversation = useCallback(async () => {
+    const requestVersion = ++conversationLoadVersion.current;
     try {
-      setConversationMessages(await invoke<ConversationMessage[]>("list_conversation_messages", { projectId: project.id }));
+      const messages = await invoke<ConversationMessage[]>("list_conversation_messages", { projectId: project.id });
+      if (requestVersion === conversationLoadVersion.current) setConversationMessages(messages);
     } catch {
-      setConversationMessages([]);
+      if (requestVersion === conversationLoadVersion.current) setConversationMessages([]);
     }
   }, [project.id]);
   const displayEvents = useMemo(
@@ -2205,13 +2208,9 @@ function ChatWorkspace({
   }, [prompt]);
 
   useEffect(() => {
-    let cancelled = false;
     setConversationMessages([]);
-    void invoke<ConversationMessage[]>("list_conversation_messages", { projectId: project.id })
-      .then((messages) => { if (!cancelled) setConversationMessages(messages); })
-      .catch(() => { if (!cancelled) setConversationMessages([]); });
-    return () => { cancelled = true; };
-  }, [project.id]);
+    void refreshConversation();
+  }, [refreshConversation]);
 
   useEffect(() => {
     if (!runSession || !["completed", "error", "cancelled"].includes(runSession.status)) return;
@@ -2230,7 +2229,7 @@ function ChatWorkspace({
         <div>
           <div className="eyebrow"><Sparkles size={12} /> AGENT WORKSPACE</div>
           <h1>{runSession ? providerLabels[runSession.run.provider] + " conversation" : agentMode === "ask" ? "Ask about your project" : agentMode === "plan" ? "Plan the next change" : "Work with an agent"}</h1>
-          <p>Project context: <strong>{project.name}</strong>. Ask and Plan send a read-only run now or let you stack it for later. Agent tasks stay in the approval queue.</p>
+          <p>Project context: <strong>{project.name}</strong>. Ask and Plan send a read-only run now or let you stack it for later. Chat history stays local and follows this project across providers.</p>
         </div>
         <div className="chat-heading-status">
           <span className={providerReady ? "provider-status ready" : "provider-status"}>
