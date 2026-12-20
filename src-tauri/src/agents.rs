@@ -469,7 +469,7 @@ async fn handle_session_message(
     message: SessionMessage,
 ) -> Result<Option<String>, String> {
     match message {
-        SessionMessage::Message(dispatch) => {
+        SessionMessage::SessionMessage(dispatch) => {
             let app = app.clone();
             let run_id = run_id.to_string();
             let item_id = item_id.to_string();
@@ -542,10 +542,7 @@ async fn handle_session_message(
                 .map_err(|_| "Relay could not process a provider update".to_string())?;
             Ok(None)
         }
-        SessionMessage::PromptResponse(response) => {
-            let response = response.map_err(|_| "Provider prompt failed".to_string())?;
-            Ok(Some(format!("{:?}", response.stop_reason)))
-        }
+        SessionMessage::StopReason(stop_reason) => Ok(Some(format!("{:?}", stop_reason))),
         _ => Ok(None),
     }
 }
