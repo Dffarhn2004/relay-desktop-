@@ -49,6 +49,7 @@ import type {
   AgentRun,
   AgentRunSession,
   AppSettings,
+  ConversationMessage,
   FileEntry,
   FigCraftToolResult,
   FigCraftToolsResponse,
@@ -2185,6 +2186,14 @@ function ChatWorkspace({
   onCancelRun: () => void;
 }) {
   const threadRef = useRef<HTMLDivElement | null>(null);
+  const [conversationMessages, setConversationMessages] = useState<ConversationMessage[]>([]);
+  const refreshConversation = useCallback(async () => {
+    try {
+      setConversationMessages(await invoke<ConversationMessage[]>("list_conversation_messages", { projectId: project.id }));
+    } catch {
+      setConversationMessages([]);
+    }
+  }, [project.id]);
   const displayEvents = useMemo(
     () => groupAgentEvents(runSession?.events ?? []),
     [runSession?.events],
@@ -2196,9 +2205,24 @@ function ChatWorkspace({
   }, [prompt]);
 
   useEffect(() => {
+    let cancelled = false;
+    setConversationMessages([]);
+    void invoke<ConversationMessage[]>("list_conversation_messages", { projectId: project.id })
+      .then((messages) => { if (!cancelled) setConversationMessages(messages); })
+      .catch(() => { if (!cancelled) setConversationMessages([]); });
+    return () => { cancelled = true; };
+  }, [project.id]);
+
+  useEffect(() => {
+    if (!runSession || !["completed", "error", "cancelled"].includes(runSession.status)) return;
+    if (runSession.run.mode !== "ask" && runSession.run.mode !== "plan") return;
+    void refreshConversation();
+  }, [refreshConversation, runSession?.run.runId, runSession?.run.mode, runSession?.status]);
+
+  useEffect(() => {
     const node = threadRef.current;
     if (node) node.scrollTop = node.scrollHeight;
-  }, [displayEvents.length]);
+  }, [conversationMessages.length, displayEvents.length]);
 
   return (
     <section className="chat-pane">
@@ -2226,6 +2250,16 @@ function ChatWorkspace({
       </div>
 
       <div className="chat-thread" ref={threadRef}>
+        {conversationMessages
+          .filter((message) => message.itemId !== runSession?.run.itemId)
+          .map((message) => message.role === "user" ? (
+            <div className="chat-user-message" key={message.id}><p>{message.content}</p>{message.status !== "done" && <small className="chat-message-status">{statusLabels[message.status] ?? message.status}</small>}</div>
+          ) : (
+            <div className="chat-history-assistant" key={message.id}>
+              <div><Bot size={13} /><strong>{providerLabels[message.provider]}</strong></div>
+              <p>{message.content}</p>
+            </div>
+          ))}
         {!runSession && (
           <div className="thread-welcome">
             <div className="thread-welcome-mark"><Sparkles size={17} /></div>

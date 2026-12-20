@@ -1,4 +1,5 @@
 mod agents;
+mod conversations;
 mod figcraft_mcp;
 mod memory;
 mod models;
@@ -15,8 +16,8 @@ use tauri::Manager;
 pub use figcraft_mcp::{FigCraftMcpStatus, FigCraftMcpTool, FigCraftMcpToolList};
 pub use models::{
     AppSettings, EnqueuePromptInput, FigCraftRoots, FileEntry, GitChange, GitStatus,
-    IntegrationStatus, MemoryBundle, Project, ProviderStatus, QueueItem, SaveAppSettingsInput,
-    SaveMemoryInput, SearchMatch, SearchResult,
+    ConversationMessage, IntegrationStatus, MemoryBundle, Project, ProviderStatus, QueueItem,
+    SaveAppSettingsInput, SaveMemoryInput, SearchMatch, SearchResult,
 };
 
 pub fn run() {
@@ -36,6 +37,7 @@ pub fn run() {
             agents::start_agent_run,
             agents::respond_agent_permission,
             agents::cancel_agent_run,
+            conversations::list_conversation_messages,
             projects::list_projects,
             projects::open_project,
             projects::remove_project,

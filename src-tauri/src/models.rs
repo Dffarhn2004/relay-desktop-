@@ -66,6 +66,19 @@ pub struct QueueItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ConversationMessage {
+    pub id: String,
+    pub project_id: String,
+    pub provider: String,
+    pub role: String,
+    pub item_id: String,
+    pub content: String,
+    pub created_at: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProviderStatus {
     pub id: String,
     pub label: String,

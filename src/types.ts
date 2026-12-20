@@ -187,4 +187,15 @@ export interface AgentRunSession {
   events: AgentEvent[];
 }
 
+export interface ConversationMessage {
+  id: string;
+  projectId: string;
+  provider: ProviderId;
+  role: "user" | "assistant";
+  itemId: string;
+  content: string;
+  createdAt: string;
+  status: QueueStatus;
+}
+
 export type InvokeFn = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;

@@ -220,6 +220,11 @@ kbd { padding: 1px 4px; border: 1px solid #424242; border-radius: 3px; color: #8
 .thread-welcome p { margin: 4px 0 0; color: #9a9a9a; font-size: 9px; line-height: 1.6; }
 .chat-user-message { align-self: flex-end; max-width: min(88%, 620px); }
 .chat-user-message p { margin: 0; padding: 9px 11px; border: 1px solid #3c3c3c; border-radius: 8px 8px 2px 8px; background: #2b2b2b; color: #e0e0e0; font-size: 9px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-message-status { display: block; margin: 4px 2px 0; color: #8f9aa8; font-size: 8px; text-align: right; }
+.chat-history-assistant { align-self: flex-start; width: min(96%, 740px); display: flex; flex-direction: column; gap: 6px; }
+.chat-history-assistant > div { display: flex; align-items: center; gap: 6px; color: #9da7b3; font-size: 9px; }
+.chat-history-assistant > div svg { color: #78bbff; }
+.chat-history-assistant p { margin: 0; padding: 11px 12px; border: 1px solid #30343a; border-radius: 8px 8px 8px 2px; background: #1e1f22; color: #d7dce3; font-size: 10px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
 .connection-callout, .mode-warning { max-width: 620px; display: flex; align-items: flex-start; gap: 8px; padding: 9px 10px; border: 1px solid #4b432d; border-radius: 6px; background: #2b281f; color: #c8bb90; font-size: 9px; line-height: 1.5; }
 .connection-callout svg, .mode-warning svg { flex: none; margin-top: 1px; }
 .connection-callout strong { color: #e2d6aa; font-weight: 600; }

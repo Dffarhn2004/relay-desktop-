@@ -70,6 +70,18 @@ impl AppState {
                     retry_item_id TEXT NOT NULL UNIQUE REFERENCES queue_items(id) ON DELETE CASCADE,
                     created_at TEXT NOT NULL
                  );
+                 CREATE TABLE IF NOT EXISTS chat_messages (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    provider TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+                    source_item_id TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(source_item_id, role)
+                 );
+                 CREATE INDEX IF NOT EXISTS chat_messages_project_provider
+                    ON chat_messages(project_id, provider, created_at);
                  CREATE INDEX IF NOT EXISTS queue_items_project_created
                     ON queue_items(project_id, created_at);
                  CREATE TABLE IF NOT EXISTS figcraft_roots (

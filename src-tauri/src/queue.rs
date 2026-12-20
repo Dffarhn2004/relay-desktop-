@@ -6,6 +6,7 @@ use uuid::Uuid;
 use std::path::{Path, PathBuf};
 
 use crate::models::{MemoryBundle, QueueItem};
+use crate::conversations::insert_user_message;
 use crate::memory::load_memory_for_agent;
 use crate::projects::{git_diff_for_agent, project_for_memory};
 use crate::security::verify_registered_root;
@@ -315,9 +316,12 @@ pub fn enqueue_prompt(
         linked_review_count: 0,
         has_retry: false,
     };
-    let db = state.lock_db()?;
+    let mut db = state.lock_db()?;
+    let tx = db
+        .transaction()
+        .map_err(|error| format!("Could not start queue update: {error}"))?;
     let pause_key = queue_pause_key(&item.project_id);
-    let paused = db
+    let paused = tx
         .query_row(
             "SELECT value FROM app_settings WHERE key = ?1",
             [&pause_key],
@@ -330,14 +334,14 @@ pub fn enqueue_prompt(
     if paused {
         item.status = "paused".into();
     }
-    let position: i64 = db
+    let position: i64 = tx
         .query_row(
             "SELECT COALESCE(MAX(position), -1) + 1 FROM queue_items WHERE project_id = ?1",
             [&item.project_id],
             |row| row.get(0),
         )
         .map_err(|error| format!("Could not determine queue position: {error}"))?;
-    db.execute(
+    tx.execute(
         "INSERT INTO queue_items(id, project_id, title, prompt, kind, provider, mode, status, created_at, updated_at, approved_at, position) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11)",
         params![
             item.id,
@@ -354,6 +358,9 @@ pub fn enqueue_prompt(
         ],
     )
     .map_err(|error| format!("Could not add prompt to the queue: {error}"))?;
+    insert_user_message(&tx, &item)?;
+    tx.commit()
+        .map_err(|error| format!("Could not save the queued prompt: {error}"))?;
     item.position = position;
     Ok(item)
 }
@@ -1051,6 +1058,7 @@ pub fn retry_queue_item(item_id: String, state: State<'_, AppState>) -> Result<Q
         ],
     )
     .map_err(|error| format!("Could not retry queue item: {error}"))?;
+    insert_user_message(&tx, &retry)?;
     tx.execute(
         "INSERT INTO queue_retry_links(previous_item_id, retry_item_id, created_at) VALUES (?1, ?2, ?3)",
         params![previous_id, retry.id, timestamp],
