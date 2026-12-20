@@ -227,6 +227,7 @@ function App() {
   const [editorFocusRequest, setEditorFocusRequest] = useState(0);
   const paletteReturnFocusRef = useRef<HTMLElement | null>(null);
   const skipPaletteFocusRestoreRef = useRef(false);
+  const quickOpenRequestRef = useRef(0);
   const [projectTransitioning, setProjectTransitioning] = useState(false);
   const projectTransitioningRef = useRef(false);
   const [editorLayoutReadyProjectId, setEditorLayoutReadyProjectId] = useState<string | null>(null);
@@ -590,13 +591,14 @@ function App() {
     }
   };
 
-  const openFile = async (path: string): Promise<boolean> => {
-    if (!activeProject || projectTransitioningRef.current || filePathMutationInFlight.current > 0 || editorLayoutReadyProjectId !== activeProject.id) return false;
+  const openFile = async (path: string, isCancelled: () => boolean = () => false): Promise<boolean> => {
+    if (isCancelled() || !activeProject || projectTransitioningRef.current || filePathMutationInFlight.current > 0 || editorLayoutReadyProjectId !== activeProject.id) return false;
     const projectId = activeProject.id;
     const currentProjectGeneration = projectGeneration.current;
     const currentPathMutationVersion = filePathMutationVersion.current;
     const selectionRequestId = ++fileSelectionRequest.current;
     if (openTabs.includes(path)) {
+      if (isCancelled()) return false;
       setSelectedFile(path);
       return true;
     }
@@ -606,14 +608,15 @@ function App() {
         projectId,
         relativePath: path,
       });
-      if (currentProjectGeneration !== projectGeneration.current || currentPathMutationVersion !== filePathMutationVersion.current) return false;
+      if (isCancelled() || currentProjectGeneration !== projectGeneration.current || currentPathMutationVersion !== filePathMutationVersion.current) return false;
       setOpenTabs((current) => current.includes(path) ? current : [...current, path]);
       setFileContents((current) => ({ ...current, [path]: content }));
       setSavedFileContents((current) => ({ ...current, [path]: content }));
-      if (selectionRequestId === fileSelectionRequest.current) setSelectedFile(path);
+      if (selectionRequestId !== fileSelectionRequest.current) return false;
+      setSelectedFile(path);
       return true;
     } catch (value) {
-      if (currentProjectGeneration === projectGeneration.current && selectionRequestId === fileSelectionRequest.current) reportError(value);
+      if (!isCancelled() && currentProjectGeneration === projectGeneration.current && selectionRequestId === fileSelectionRequest.current) reportError(value);
       return false;
     }
   };
@@ -1376,6 +1379,7 @@ function App() {
 
   const closePalette = useCallback(() => {
     const returnFocus = paletteReturnFocusRef.current;
+    quickOpenRequestRef.current += 1;
     const shouldRestoreFocus = !skipPaletteFocusRestoreRef.current;
     skipPaletteFocusRestoreRef.current = false;
     setPaletteMode(null);
@@ -1826,8 +1830,9 @@ function App() {
           onQueryChange={setPaletteQuery}
           onClose={closePalette}
           onOpenFile={async (path) => {
-            const opened = await openFile(path);
-            if (!opened) return false;
+            const requestId = ++quickOpenRequestRef.current;
+            const opened = await openFile(path, () => requestId !== quickOpenRequestRef.current);
+            if (!opened || requestId !== quickOpenRequestRef.current) return false;
             if (workspace === "chat" || workspace === "design") setWorkspace("hybrid");
             setActivity("explorer");
             setSidePanelOpen(true);
@@ -1878,6 +1883,8 @@ function CommandPalette({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
   const [selectionError, setSelectionError] = useState<string | null>(null);
+  const [selectionPending, setSelectionPending] = useState(false);
+  const selectionPendingRef = useRef(false);
   const queryText = query.trim().toLowerCase();
   const filteredFiles = useMemo(
     () => files.filter((file) => (file.name + " " + file.path).toLowerCase().includes(queryText)),
@@ -1926,18 +1933,23 @@ function CommandPalette({
   const choose = async (index: number) => {
     if (mode === "files") {
       const file = filteredFiles[index];
-      if (file) {
-        try {
-          const opened = await onOpenFile(file.path);
-          if (opened === false) {
-            setSelectionError("The file is not ready to open yet. Wait for project loading or the current file operation, then try again.");
-            return;
-          }
-          setSelectionError(null);
-          onClose();
-        } catch {
-          setSelectionError("Could not open this file. Resolve the workbench error, then try again.");
+      if (!file || selectionPendingRef.current) return;
+      selectionPendingRef.current = true;
+      setSelectionPending(true);
+      setSelectionError(null);
+      try {
+        const opened = await onOpenFile(file.path);
+        if (opened === false) {
+          setSelectionError("The file is not ready to open yet. Wait for project loading or the current file operation, then try again.");
+          return;
         }
+        setSelectionError(null);
+        onClose();
+      } catch {
+        setSelectionError("Could not open this file. Resolve the workbench error, then try again.");
+      } finally {
+        selectionPendingRef.current = false;
+        setSelectionPending(false);
       }
       return;
     }
@@ -1994,6 +2006,7 @@ function CommandPalette({
               type="button"
               key={file.path}
               className={index === activeIndex ? "palette-result active" : "palette-result"}
+              disabled={selectionPending}
               onMouseEnter={() => setActiveIndex(index)}
               onClick={() => void choose(index)}
             >
@@ -2020,6 +2033,7 @@ function CommandPalette({
               <span>{item.label}</span><kbd>{item.keys}</kbd>
             </div>
           )) : <div className="palette-empty">No shortcuts match this search.</div>)}
+          {selectionPending && <div className="palette-error" role="status" aria-live="polite">Opening file…</div>}
           {selectionError && <div className="palette-error" role="status" aria-live="polite">{selectionError}</div>}
         </div>
         <div className="palette-footer">
