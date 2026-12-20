@@ -546,6 +546,7 @@ kbd { padding: 1px 4px; border: 1px solid #424242; border-radius: 3px; color: #8
 .palette-shortcut-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 7px 9px; border-radius: 4px; color: #c8c8c8; font-size: 10px; }
 .palette-shortcut-row:nth-child(odd) { background: #2a2a2a; }
 .palette-empty { padding: 22px 12px; color: #8d8d8d; text-align: center; font-size: 10px; }
+.palette-error { padding: 6px 9px; color: #f48771; font-size: 10px; }
 .palette-footer { display: flex; align-items: center; gap: 14px; padding: 8px 11px; border-top: 1px solid #3c3c3c; color: #929292; font-size: 8px; }
 .palette-footer span { display: inline-flex; align-items: center; gap: 4px; }
 .palette-footer kbd { padding: 1px 4px; }
