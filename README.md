@@ -25,3 +25,4 @@ pnpm tauri dev
 ```
 
 The application is designed to use locally installed provider CLIs and FigCraft's MCP server. It does not claim a provider or design-tool connection until Relay can verify it.
+

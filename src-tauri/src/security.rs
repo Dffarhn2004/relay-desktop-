@@ -1,0 +1,319 @@
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+pub const MAX_TEXT_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_MEMORY_BYTES: usize = 64 * 1024;
+
+const HIDDEN_DIRECTORY_NAMES: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".relay",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".venv",
+    "venv",
+    "__pycache__",
+];
+
+pub fn is_link_or_reparse_point(path: &Path) -> Result<bool, String> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|error| format!("Could not inspect project path: {error}"))?;
+    if metadata.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Canonicalize a folder selected by the user. The final directory itself must
+/// be a real directory rather than a symlink or Windows reparse point.
+pub fn canonicalize_selected_root(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err("Choose an absolute project folder path".into());
+    }
+    if is_link_or_reparse_point(path)? {
+        return Err("The selected project folder cannot be a symbolic link or reparse point".into());
+    }
+    let canonical = fs::canonicalize(path)
+        .map_err(|error| format!("Could not open that project folder: {error}"))?;
+    if !canonical.is_dir() {
+        return Err("The selected project path is not a folder".into());
+    }
+    Ok(canonical)
+}
+
+/// Verify a path already stored as the canonical project root. Comparing the
+/// canonical target with the stored value detects a replaced parent link or a
+/// moved folder instead of silently retargeting the project ID.
+pub fn verify_registered_root(path: &Path) -> Result<PathBuf, String> {
+    if is_link_or_reparse_point(path)? {
+        return Err("The active project folder was replaced by a symbolic link or reparse point".into());
+    }
+    let canonical = fs::canonicalize(path)
+        .map_err(|error| format!("The active project folder is unavailable: {error}"))?;
+    if !canonical.is_dir() {
+        return Err("The active project path is not a folder".into());
+    }
+    #[cfg(windows)]
+    let same_path = canonical
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&path.to_string_lossy());
+    #[cfg(not(windows))]
+    let same_path = canonical == path;
+    if !same_path {
+        return Err("The active project folder moved or changed. Reopen it to confirm its new location.".into());
+    }
+    Ok(canonical)
+}
+
+/// Resolve a project-relative path without following symlinks. The project root is
+/// canonicalized separately from user input so a UI-supplied path can never widen scope.
+pub fn resolve_project_path(
+    root: &Path,
+    relative: &str,
+    allow_missing_final: bool,
+) -> Result<PathBuf, String> {
+    if relative.trim().is_empty() {
+        return Err("A project-relative file path is required".into());
+    }
+    if relative.contains('\0') {
+        return Err("The path contains an invalid character".into());
+    }
+
+    let supplied = Path::new(relative);
+    if supplied.is_absolute() {
+        return Err("Absolute paths are outside the active project".into());
+    }
+
+    let mut parts = Vec::new();
+    for component in supplied.components() {
+        match component {
+            Component::Normal(value) => parts.push(value.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("Parent and absolute path segments are not allowed".into());
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Err("The project root is not a file".into());
+    }
+
+    let canonical_root = verify_registered_root(root)?;
+    let mut cursor = canonical_root.clone();
+    for (index, part) in parts.iter().enumerate() {
+        cursor.push(part);
+        let is_final = index + 1 == parts.len();
+        match fs::symlink_metadata(&cursor) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err("This action does not follow symbolic links".into());
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        return Err("This action does not follow reparse points".into());
+                    }
+                }
+                if !is_final && !metadata.is_dir() {
+                    return Err("A path segment is not a directory".into());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && is_final && allow_missing_final => {
+                // The parent segments were already checked and must exist.
+            }
+            Err(error) => return Err(format!("Could not access project path: {error}")),
+        }
+    }
+
+    if !cursor.starts_with(&canonical_root) {
+        return Err("The path is outside the active project".into());
+    }
+    if cursor.exists() {
+        let canonical_target = fs::canonicalize(&cursor)
+            .map_err(|error| format!("Could not resolve project path: {error}"))?;
+        if !canonical_target.starts_with(&canonical_root) {
+            return Err("The path resolves outside the active project".into());
+        }
+    }
+    Ok(cursor)
+}
+
+pub fn should_hide_relative_path(relative: &Path) -> bool {
+    let components: Vec<String> = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(value) => Some(value.to_string_lossy().to_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if components.is_empty() {
+        return true;
+    }
+
+    for directory in components.iter().take(components.len().saturating_sub(1)) {
+        if HIDDEN_DIRECTORY_NAMES.contains(&directory.as_str()) {
+            return true;
+        }
+    }
+    let file_name = components.last().expect("non-empty components");
+    is_sensitive_name(file_name)
+}
+
+pub fn is_excluded_root(relative: &Path) -> bool {
+    relative.components().any(|component| match component {
+        Component::Normal(value) => {
+            let value = value.to_string_lossy().to_lowercase();
+            HIDDEN_DIRECTORY_NAMES.contains(&value.as_str()) || is_sensitive_name(&value)
+        }
+        _ => true,
+    })
+}
+
+pub fn is_sensitive_name(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name == ".env"
+        || name.starts_with(".env.")
+        || name.contains("credential")
+        || name.contains("secret")
+        || name == "id_rsa"
+        || name == "id_ed25519"
+        || name.ends_with(".pem")
+        || name.ends_with(".p12")
+        || name.ends_with(".pfx")
+        || name.ends_with(".key")
+        || name == "token"
+        || name == "tokens.json"
+}
+
+pub fn contains_high_confidence_secret(content: &str) -> bool {
+    let lower = content.to_lowercase();
+    let token_markers = [
+        "-----begin private key-----",
+        "-----begin rsa private key-----",
+        "-----begin openssh private key-----",
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "sk-ant-api",
+        "sk-proj-",
+        "sk-live-",
+        "sk_live_",
+        "rk_live_",
+        "akia",
+        "aiza",
+        "xoxb-",
+        "xoxb_",
+    ];
+    if token_markers.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+
+    lower.lines().any(|line| {
+        let line = line.trim();
+        let (left, value, equals_assignment) = if let Some((left, value)) = line.split_once('=') {
+            (left, value, true)
+        } else if let Some((left, value)) = line.split_once(':') {
+            (left, value, false)
+        } else {
+            return false;
+        };
+        if !equals_assignment
+            && ["const ", "let ", "var ", "export "]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        {
+            return false;
+        }
+        // Remove declaration/type syntax so `const API_KEY: string = ...`,
+        // `export API_KEY=...`, and `let password = ...` are treated alike.
+        let left = left.split(':').next().unwrap_or(left);
+        let key: String = left
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric())
+            .collect();
+        let key_like = [
+            "apikey",
+            "accesskey",
+            "accesstoken",
+            "refreshtoken",
+            "password",
+            "passwd",
+            "clientsecret",
+            "secretaccesskey",
+            "secretkey",
+            "privatekey",
+            "token",
+        ]
+        .iter()
+        .any(|suffix| key.ends_with(suffix));
+        let value = value
+            .trim()
+            .trim_end_matches(|character| character == ';' || character == ',')
+            .trim();
+        let value_lower = value.to_lowercase();
+        let empty_value = value.is_empty()
+            || matches!(value_lower.as_str(), "\"\"" | "''" | "null" | "none" | "undefined");
+        let environment_reference = [
+            "process.env",
+            "std::env",
+            "env::var",
+            "os.getenv",
+            "getenv(",
+            "$",
+        ]
+        .iter()
+        .any(|marker| value_lower.starts_with(marker));
+        key_like && !empty_value && !environment_reference
+    })
+}
+
+pub fn reject_sensitive_project_file(relative: &Path) -> Result<(), String> {
+    if should_hide_relative_path(relative) {
+        return Err("This file is excluded from agent context for safety".into());
+    }
+    Ok(())
+}
+
+pub fn replace_file_atomically(source: &Path, destination: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::iter::once;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+
+        let source: Vec<u16> = source.as_os_str().encode_wide().chain(once(0)).collect();
+        let destination: Vec<u16> = destination.as_os_str().encode_wide().chain(once(0)).collect();
+        let result = unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if result == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(source, destination)
+    }
+}

@@ -1,0 +1,123 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use rusqlite::Connection;
+use tauri::{AppHandle, Manager};
+
+use crate::terminal::TerminalSessions;
+
+pub struct AppState {
+    pub db: Mutex<Connection>,
+    pub data_dir: PathBuf,
+    pub terminals: TerminalSessions,
+}
+
+impl AppState {
+    pub fn initialize(app: &AppHandle) -> Result<Self, String> {
+        let data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|error| format!("Could not resolve Relay data directory: {error}"))?;
+        fs::create_dir_all(&data_dir)
+            .map_err(|error| format!("Could not create Relay data directory: {error}"))?;
+
+        let db_path = data_dir.join("relay.sqlite3");
+        let connection = Connection::open(&db_path)
+            .map_err(|error| format!("Could not open Relay database: {error}"))?;
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;
+                 CREATE TABLE IF NOT EXISTS projects (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    name TEXT NOT NULL,
+                    path TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL,
+                    last_opened_at TEXT NOT NULL,
+                    is_recent INTEGER NOT NULL DEFAULT 1
+                 );
+                 CREATE TABLE IF NOT EXISTS queue_items (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    approved_at TEXT,
+                    position INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE INDEX IF NOT EXISTS queue_items_project_created
+                    ON queue_items(project_id, created_at);
+                 CREATE TABLE IF NOT EXISTS figcraft_roots (
+                    project_id TEXT PRIMARY KEY NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    read_root TEXT NOT NULL,
+                    write_root TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY NOT NULL,
+                    value TEXT NOT NULL
+                 );",
+            )
+            .map_err(|error| format!("Could not initialize Relay database: {error}"))?;
+
+        let has_position = {
+            let mut statement = connection
+                .prepare("PRAGMA table_info(queue_items)")
+                .map_err(|error| format!("Could not inspect Relay database: {error}"))?;
+            let names = statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|error| format!("Could not inspect Relay database: {error}"))?;
+            let mut found = false;
+            for name in names {
+                if name.map_err(|error| format!("Could not inspect Relay database: {error}"))? == "position" {
+                    found = true;
+                }
+            }
+            found
+        };
+        if !has_position {
+            connection
+                .execute("ALTER TABLE queue_items ADD COLUMN position INTEGER NOT NULL DEFAULT 0", [])
+                .map_err(|error| format!("Could not update Relay database: {error}"))?;
+        }
+        let has_is_recent = {
+            let mut statement = connection
+                .prepare("PRAGMA table_info(projects)")
+                .map_err(|error| format!("Could not inspect Relay database: {error}"))?;
+            let names = statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|error| format!("Could not inspect Relay database: {error}"))?;
+            let mut found = false;
+            for name in names {
+                if name.map_err(|error| format!("Could not inspect Relay database: {error}"))? == "is_recent" {
+                    found = true;
+                }
+            }
+            found
+        };
+        if !has_is_recent {
+            connection
+                .execute("ALTER TABLE projects ADD COLUMN is_recent INTEGER NOT NULL DEFAULT 1", [])
+                .map_err(|error| format!("Could not update Relay database: {error}"))?;
+        }
+
+        Ok(Self {
+            db: Mutex::new(connection),
+            data_dir,
+            terminals: TerminalSessions::default(),
+        })
+    }
+
+    pub fn lock_db(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        self.db
+            .lock()
+            .map_err(|_| "Relay database lock is unavailable".to_string())
+    }
+}
