@@ -210,6 +210,7 @@ function App() {
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [startingRunItemId, setStartingRunItemId] = useState<string | null>(null);
   const continueReviewBatchRef = useRef<(itemId: string) => Promise<void>>(async () => undefined);
+  const showDesignPreviewRef = useRef<(itemId: string) => void>(() => undefined);
   const advancingReviewBatchItems = useRef(new Set<string>());
   const resumeReviewBatchesRef = useRef<(projectId: string) => Promise<void>>(async () => undefined);
   const pendingReviewResumeProjects = useRef(new Set<string>());
@@ -518,6 +519,7 @@ function App() {
         );
         if (event.kind === "complete") {
           void continueReviewBatchRef.current(event.itemId);
+          showDesignPreviewRef.current(event.itemId);
         }
       }
     })
@@ -946,6 +948,7 @@ function App() {
       }
       if (terminalEvent?.kind === "complete") {
         void continueReviewBatchRef.current(item.id);
+        if (item.kind === "design") showDesignPreviewRef.current(item.id);
       }
     } catch (value) {
       pendingCancelItemIds.current.delete(item.id);
@@ -1368,6 +1371,12 @@ function App() {
     try {
       setBusy(true);
       setError(null);
+      await invoke("approve_figcraft_tool_call", {
+        projectId: activeProject.id,
+        queueItemId,
+        toolName,
+        arguments: argumentsObject,
+      });
       const result = await invoke<FigCraftToolResult>("call_figcraft_mcp_tool", {
         projectId: activeProject.id,
         queueItemId,
@@ -1377,7 +1386,7 @@ function App() {
       setFigcraftToolResult(result);
       setFigcraftResultQueueItemId(queueItemId);
       setNotice(result.isError
-        ? "FigCraft returned an error. The approved task remains available for retry."
+        ? "FigCraft returned an error. Approve the action again to retry."
         : "FigCraft returned a tool result in the design canvas.");
       return result;
     } catch (value) {
@@ -1427,24 +1436,34 @@ function App() {
       setError("Approve this design task before sending it to FigCraft.");
       return;
     }
-    let availableTools = figcraftTools?.tools ?? [];
-    if (!figcraft?.connected) {
-      const connectedTools = await connectFigcraftForDesign();
-      if (!connectedTools) return;
-      availableTools = connectedTools;
+    // Relay's own session renders the preview; the provider gets its own
+    // FigCraft MCP server and builds the design with FigCraft's tools.
+    if (!figcraft?.connected && !(await connectFigcraftForDesign())) return;
+    setWorkspace("design");
+    await startAgentRun(item);
+  };
+
+  const showDesignPreview = async (item: QueueItem) => {
+    if (!activeProject || item.projectId !== activeProject.id || item.kind !== "design") return;
+    try {
+      if (!figcraft?.connected && !(await connectFigcraftForDesign())) return;
+      setBusy(true);
+      const result = await invoke<FigCraftToolResult>("preview_figcraft_design", {
+        projectId: activeProject.id,
+        queueItemId: item.id,
+      });
+      setFigcraftToolResult(result);
+      setFigcraftResultQueueItemId(item.id);
+      if (result.isError) setError("FigCraft could not open the saved design.");
+    } catch (value) {
+      reportError(value);
+    } finally {
+      setBusy(false);
     }
-    const tool = chooseDesignTool(availableTools);
-    if (!tool) {
-      setError("FigCraft is connected, but Relay cannot turn this request into a FigCraft action by itself yet. The coding agent needs direct access to FigCraft for that (planned follow-up). You can still run a tool manually in Settings → Advanced MCP tools.");
-      return;
-    }
-    const argumentsObject = buildDesignToolArguments(tool, item.prompt, activeProject);
-    if (!argumentsObject) {
-      setError("This FigCraft action needs arguments Relay cannot infer safely. Review the schema in Settings → Advanced MCP tools.");
-      return;
-    }
-    const result = await runFigcraftTool(item.id, tool.name, argumentsObject);
-    if (result && !result.isError) await changeQueueStatus(item, "done");
+  };
+  showDesignPreviewRef.current = (itemId: string) => {
+    const item = queue.find((current) => current.id === itemId);
+    if (item?.kind === "design") void showDesignPreview(item);
   };
 
   const createDesignHandoff = () => {
@@ -1812,6 +1831,7 @@ function App() {
             onCreateDesignFromConversation={createDesignFromConversation}
             onAuthorizeDesignTask={authorizeDesignTask}
             onRunDesignTask={runDesignTask}
+            onShowDesignPreview={showDesignPreview}
             onRetryDesignTask={retryQueueItem}
             onResumeDesignQueue={toggleQueuePause}
             onCreateHandoff={createDesignHandoff}
@@ -2918,6 +2938,7 @@ function ChatWorkspace({
   onCreateDesignFromConversation,
   onAuthorizeDesignTask,
   onRunDesignTask,
+  onShowDesignPreview,
   onRetryDesignTask,
   onResumeDesignQueue,
   onOpenSettings,
@@ -2951,6 +2972,7 @@ function ChatWorkspace({
   onCreateDesignFromConversation?: (request: string, response: string) => void;
   onAuthorizeDesignTask?: (item: QueueItem) => void;
   onRunDesignTask?: (item: QueueItem) => void;
+  onShowDesignPreview?: (item: QueueItem) => void;
   onRetryDesignTask?: (item: QueueItem) => void;
   onResumeDesignQueue?: () => void;
   onOpenSettings?: () => void;
@@ -3078,7 +3100,7 @@ function ChatWorkspace({
                     <RelayIcon name="approval" size={16} /> {item.status === "awaiting_approval" ? "Review" : "Approve"}
                   </button>
                 ) : item.status === "approved" ? (
-                  <button className="primary-button" onClick={() => onRunDesignTask?.(item)} disabled={busy || !figcraftConnected}>
+                  <button className="primary-button" onClick={() => onRunDesignTask?.(item)} disabled={busy || Boolean(activeRunId) || Boolean(startingRunItemId)}>
                     <RelayIcon name="design" size={16} /> Create in FigCraft
                   </button>
                 ) : item.status === "running" ? (
@@ -3086,7 +3108,9 @@ function ChatWorkspace({
                 ) : item.status === "paused" ? (
                   <button className="secondary-button" onClick={onResumeDesignQueue} disabled={busy}>Resume</button>
                 ) : item.status === "done" ? (
-                  <span className="design-task-ready"><RelayIcon name="complete" size={16} /> Design ready</span>
+                  <button className="secondary-button" onClick={() => onShowDesignPreview?.(item)} disabled={busy}>
+                    <RelayIcon name="complete" size={16} /> Show design
+                  </button>
                 ) : (
                   <button className="secondary-button" onClick={() => onRetryDesignTask?.(item)} disabled={busy || !!item.hasRetry}>
                     {item.hasRetry ? "Retry queued" : "Queue again"}
@@ -3628,6 +3652,7 @@ function DesignWorkspace({
   onCreateDesignFromConversation,
   onAuthorizeDesignTask,
   onRunDesignTask,
+  onShowDesignPreview,
   onRetryDesignTask,
   onResumeDesignQueue,
   onCreateHandoff,
@@ -3663,6 +3688,7 @@ function DesignWorkspace({
   onCreateDesignFromConversation: (request: string, response: string) => void;
   onAuthorizeDesignTask: (item: QueueItem) => void;
   onRunDesignTask: (item: QueueItem) => void;
+  onShowDesignPreview: (item: QueueItem) => void;
   onRetryDesignTask: (item: QueueItem) => void;
   onResumeDesignQueue: () => void;
   onCreateHandoff: () => void;
@@ -3767,6 +3793,7 @@ function DesignWorkspace({
             onCreateDesignFromConversation={onCreateDesignFromConversation}
             onAuthorizeDesignTask={onAuthorizeDesignTask}
             onRunDesignTask={onRunDesignTask}
+            onShowDesignPreview={onShowDesignPreview}
             onRetryDesignTask={onRetryDesignTask}
             onResumeDesignQueue={onResumeDesignQueue}
             onOpenSettings={onOpenSettings}
@@ -3776,99 +3803,6 @@ function DesignWorkspace({
       </div>
     </div>
   );
-}
-
-function chooseDesignTool(tools: FigCraftMcpTool[]): FigCraftMcpTool | null {
-  const designTerms = ["design", "mockup", "prototype", "wireframe", "frame", "screen", "component", "visual", "layout"];
-  const actionTerms = ["create", "generate", "render", "build", "apply", "update", "add", "draw", "make"];
-  const readOnlyPrefixes = ["get", "read", "list", "search", "inspect", "fetch", "export", "find", "query", "load", "view", "show"];
-  const scored = tools.map((tool) => {
-    const nameTokens = tool.name.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-    const description = (tool.description ?? "").toLowerCase();
-    const hasReadOnlyPrefix = nameTokens.length > 0 && readOnlyPrefixes.includes(nameTokens[0]);
-    const hasDesignContext = designTerms.some((term) => nameTokens.includes(term) || description.includes(term));
-    const hasDescriptionAction = actionTerms.some((term) => description.includes(term));
-    const hasNamedAction = actionTerms.some((term) => nameTokens.includes(term))
-      || (["design", "prototype", "wireframe"].includes(nameTokens[0]) && hasDescriptionAction);
-    const score = hasReadOnlyPrefix || !hasDesignContext || !hasNamedAction
-      ? 0
-      : designTerms.reduce((total, term) => total + (nameTokens.includes(term) ? 3 : description.includes(term) ? 1 : 0), 0)
-        + actionTerms.reduce((total, term) => total + (nameTokens.includes(term) ? 3 : 0), 0);
-    return { tool, score };
-  }).filter((entry) => entry.score > 0).sort((left, right) => right.score - left.score);
-  if (!scored.length || (scored.length > 1 && scored[0].score === scored[1].score)) return null;
-  return scored[0].tool;
-}
-
-function buildDesignToolArguments(
-  tool: FigCraftMcpTool,
-  designPrompt: string,
-  project: Project,
-): Record<string, unknown> | null {
-  const schema = tool.inputSchema;
-  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return null;
-  const rawProperties = schema.properties;
-  const properties = rawProperties && typeof rawProperties === "object" && !Array.isArray(rawProperties)
-    ? rawProperties as Record<string, unknown>
-    : {};
-  const required = Array.isArray(schema.required) ? schema.required : [];
-  const output: Record<string, unknown> = {};
-  let includesDesignContext = false;
-
-  for (const rawName of required) {
-    if (typeof rawName !== "string") return null;
-    const name = rawName.toLowerCase();
-    const rawField = properties[rawName];
-    if (!rawField || typeof rawField !== "object" || Array.isArray(rawField)) return null;
-    const field = rawField as Record<string, unknown>;
-    const values = Array.isArray(field.enum) ? field.enum.filter((value) => typeof value === "string") as string[] : [];
-    if (values.length) {
-      const preferred = name.includes("viewport") || name.includes("device")
-        ? values.find((value) => /desktop/i.test(value))
-        : name.includes("mode") || name.includes("action")
-          ? values.find((value) => /design|create|generate/i.test(value))
-          : name.includes("format") || name.includes("output")
-            ? values.find((value) => /image|svg|png|json/i.test(value))
-            : typeof field.default === "string" && values.includes(field.default)
-              ? field.default
-              : undefined;
-      if (!preferred) return null;
-      output[rawName] = preferred;
-      continue;
-    }
-
-    if (field.type === "string") {
-      if (/prompt|brief|instruction|request|design|spec|content|idea|description|message|input/.test(name)) {
-        output[rawName] = designPrompt;
-        includesDesignContext = true;
-      } else if (/project.?id/.test(name)) {
-        output[rawName] = project.id;
-      } else if (/project.?name/.test(name)) {
-        output[rawName] = project.name;
-      } else if (/^(name|title)$/.test(name)) {
-        output[rawName] = "Design · " + project.name;
-      } else if (/^(mode|device|viewport)$/.test(name)) {
-        output[rawName] = name === "mode" ? "design" : "desktop";
-      } else if (typeof field.default === "string") {
-        output[rawName] = field.default;
-      } else {
-        return null;
-      }
-    } else if (field.type === "number" || field.type === "integer") {
-      if (name.includes("width")) output[rawName] = 1440;
-      else if (name.includes("height")) output[rawName] = 900;
-      else if (typeof field.default === "number") output[rawName] = field.default;
-      else return null;
-    } else if (field.type === "boolean") {
-      output[rawName] = typeof field.default === "boolean" ? field.default : false;
-    } else if (Array.isArray(field.default) || (field.default && typeof field.default === "object")) {
-      output[rawName] = field.default;
-    } else {
-      return null;
-    }
-  }
-
-  return includesDesignContext ? output : null;
 }
 
 function defaultFigCraftArguments(schema?: Record<string, unknown>) {
@@ -4015,15 +3949,20 @@ function SettingsDialog({
   const [selectedToolName, setSelectedToolName] = useState("");
   const [toolArgumentsText, setToolArgumentsText] = useState("{}");
   const [toolArgumentsError, setToolArgumentsError] = useState<string | null>(null);
-  const approvedTasks = queue.filter(
+  const [pendingToolCall, setPendingToolCall] = useState<{ taskId: string; toolName: string; args: Record<string, unknown> } | null>(null);
+  const designTasks = queue.filter(
     (item) => item.projectId === project?.id
       && item.kind === "design"
-      && (item.status === "approved" || item.status === "running")
-      && Boolean(item.approvedAt),
+      && item.status !== "cancelled"
+      && item.status !== "paused",
   );
   const availableTools = figcraftTools?.tools ?? [];
-  const activeTask = approvedTasks.find((item) => item.id === approvedTaskId) ?? approvedTasks[0];
+  const activeTask = designTasks.find((item) => item.id === approvedTaskId) ?? designTasks[0];
   const activeTool = availableTools.find((tool) => tool.name === selectedToolName) ?? availableTools[0];
+
+  useEffect(() => {
+    setPendingToolCall(null);
+  }, [activeTask?.id, activeTool?.name, toolArgumentsText]);
 
   useEffect(() => {
     setReadRoot(figcraftRoots?.readRoot ?? "");
@@ -4051,7 +3990,14 @@ function SettingsDialog({
       return;
     }
     setToolArgumentsError(null);
-    void onRunFigcraftTool(activeTask.id, activeTool.name, parsed as Record<string, unknown>);
+    setPendingToolCall({ taskId: activeTask.id, toolName: activeTool.name, args: parsed as Record<string, unknown> });
+  };
+
+  const approvePendingToolCall = () => {
+    if (!pendingToolCall) return;
+    const call = pendingToolCall;
+    setPendingToolCall(null);
+    void onRunFigcraftTool(call.taskId, call.toolName, call.args);
   };
 
   return (
@@ -4118,9 +4064,9 @@ function SettingsDialog({
             {availableTools.length ? (
               <div className="advanced-tool-form">
                 <label className="config-field">
-                  Approved design task
-                  <select value={activeTask?.id ?? ""} onChange={(event) => setApprovedTaskId(event.target.value)} disabled={busy || !approvedTasks.length}>
-                    {approvedTasks.length ? approvedTasks.map((item) => <option key={item.id} value={item.id}>{item.title}</option>) : <option value="">Approve a design task first</option>}
+                  Design task
+                  <select value={activeTask?.id ?? ""} onChange={(event) => setApprovedTaskId(event.target.value)} disabled={busy || !designTasks.length}>
+                    {designTasks.length ? designTasks.map((item) => <option key={item.id} value={item.id}>{item.title}</option>) : <option value="">Create a design task first</option>}
                   </select>
                 </label>
                 <label className="config-field">
@@ -4135,10 +4081,23 @@ function SettingsDialog({
                   <textarea className="figcraft-arguments" value={toolArgumentsText} onChange={(event) => setToolArgumentsText(event.target.value)} spellCheck={false} disabled={busy || !activeTool} />
                 </label>
                 {toolArgumentsError && <span className="figcraft-tool-error">{toolArgumentsError}</span>}
-                <button className="secondary-button" onClick={runAdvancedTool} disabled={busy || !figcraft?.connected || !activeTask || !activeTool}>
-                  <Play size={12} /> Run approved action
-                </button>
-                <small>Needs an approved task. Writes stay in the design folder.</small>
+                {pendingToolCall ? (
+                  <div className="figcraft-tools">
+                    <strong>Approve {pendingToolCall.toolName} once?</strong>
+                    <span>{JSON.stringify(pendingToolCall.args)}</span>
+                    <div className="figcraft-connect-row">
+                      <button className="primary-button" onClick={approvePendingToolCall} disabled={busy || !figcraft?.connected}>
+                        <Check size={12} /> Approve and run
+                      </button>
+                      <button className="secondary-button" onClick={() => setPendingToolCall(null)} disabled={busy}>Cancel</button>
+                    </div>
+                  </div>
+                ) : (
+                  <button className="secondary-button" onClick={runAdvancedTool} disabled={busy || !figcraft?.connected || !activeTask || !activeTool}>
+                    <Play size={12} /> Review action
+                  </button>
+                )}
+                <small>Each approval covers this tool and these arguments once, for 15 minutes. Writes stay in the design folder.</small>
               </div>
             ) : (
               <div className="config-hint">Connect FigCraft to list its tools.</div>
