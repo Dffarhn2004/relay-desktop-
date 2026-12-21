@@ -11,15 +11,16 @@ const HIDDEN_DIRECTORY_NAMES: &[&str] = &[
     ".svn",
     ".relay",
     "node_modules",
-    "target",
-    "dist",
-    "build",
     ".next",
     ".nuxt",
     ".venv",
     "venv",
     "__pycache__",
 ];
+
+/// Usually generated output, but also legitimate source folder names
+/// (`src/build`, `docs/dist`). Callers decide with git's ignore rules.
+const OUTPUT_DIRECTORY_NAMES: &[&str] = &["target", "dist", "build"];
 
 pub fn is_link_or_reparse_point(path: &Path) -> Result<bool, String> {
     let metadata = fs::symlink_metadata(path)
@@ -179,11 +180,17 @@ pub fn is_hidden_directory_name(name: &str) -> bool {
     HIDDEN_DIRECTORY_NAMES.contains(&name.to_lowercase().as_str())
 }
 
+pub fn is_output_directory_name(name: &str) -> bool {
+    OUTPUT_DIRECTORY_NAMES.contains(&name.to_lowercase().as_str())
+}
+
 pub fn is_excluded_root(relative: &Path) -> bool {
     relative.components().any(|component| match component {
         Component::Normal(value) => {
             let value = value.to_string_lossy().to_lowercase();
-            HIDDEN_DIRECTORY_NAMES.contains(&value.as_str()) || is_sensitive_name(&value)
+            HIDDEN_DIRECTORY_NAMES.contains(&value.as_str())
+                || OUTPUT_DIRECTORY_NAMES.contains(&value.as_str())
+                || is_sensitive_name(&value)
         }
         _ => true,
     })
@@ -409,6 +416,15 @@ mod tests {
         assert!(is_hidden_directory_name(".GIT"));
         assert!(is_hidden_directory_name("node_modules"));
         assert!(!is_hidden_directory_name("src"));
+    }
+
+    #[test]
+    fn output_folder_names_are_not_blanket_hidden() {
+        assert!(!should_hide_relative_path(Path::new("src/build/index.ts")));
+        assert!(!should_hide_relative_path(Path::new("dist/app.js")));
+        assert!(is_output_directory_name("Target"));
+        assert!(should_hide_relative_path(Path::new("web/node_modules/x.js")));
+        assert!(is_excluded_root(Path::new("build")));
     }
 
     #[test]
