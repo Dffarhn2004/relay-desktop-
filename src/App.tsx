@@ -22,10 +22,7 @@ import {
   Image,
   Keyboard,
   KeyRound,
-  Layers3,
   LockKeyhole,
-  MessageSquare,
-  Pause,
   Palette,
   PanelLeftClose,
   PanelRightClose,
@@ -35,7 +32,6 @@ import {
   Search,
   Send,
   Settings2,
-  Shield,
   ShieldCheck,
   Sparkles,
   SquarePen,
@@ -110,6 +106,14 @@ const kindLabels: Record<string, string> = {
   security_review: "Security review",
   design: "Design",
   custom: "Custom task",
+};
+
+const queueKindIcons: Partial<Record<QueueKind, RelayIconName>> = {
+  implementation: "ide",
+  code_review: "code-review",
+  ui_review: "ui-review",
+  security_review: "security-review",
+  design: "design",
 };
 
 const statusLabels: Record<string, string> = {
@@ -1586,35 +1590,35 @@ function App() {
             active={activity === "explorer"}
             onClick={() => setActivity("explorer")}
           >
-            <FolderOpen size={18} />
+            <RelayIcon name="files" size={18} active={activity === "explorer"} />
           </RailButton>
           <RailButton
             label="Search"
             active={activity === "search"}
             onClick={() => setActivity("search")}
           >
-            <Search size={18} />
+            <RelayIcon name="search" size={18} active={activity === "search"} />
           </RailButton>
           <RailButton
             label="Source Control"
             active={activity === "git"}
             onClick={() => setActivity("git")}
           >
-            <GitBranch size={18} />
+            <RelayIcon name="git" size={18} active={activity === "git"} />
           </RailButton>
           <RailButton
             label="Memory"
             active={activity === "memory"}
             onClick={() => openMemory("project")}
           >
-            <BookOpenText size={18} />
+            <RelayIcon name="memory" size={18} active={activity === "memory"} />
           </RailButton>
           <RailButton
             label="Agents"
             active={activity === "agents"}
             onClick={() => setActivity("agents")}
           >
-            <Bot size={18} />
+            <RelayIcon name="agents" size={18} active={activity === "agents"} />
           </RailButton>
         </div>
         <div className="rail-bottom">
@@ -1697,10 +1701,10 @@ function App() {
                 onClick={() => setWorkspace(mode)}
                 title={"Switch to " + workspaceLabels[mode] + " · Alt+" + (index + 1)}
               >
-                {mode === "hybrid" && <Layers3 size={14} />}
-                {mode === "chat" && <MessageSquare size={14} />}
-                {mode === "ide" && <Code2 size={14} />}
-                {mode === "design" && <Palette size={14} />}
+                {mode === "hybrid" && <RelayIcon name="hybrid" size={16} active={workspace === mode} />}
+                {mode === "chat" && <RelayIcon name="chat" size={16} active={workspace === mode} />}
+                {mode === "ide" && <RelayIcon name="ide" size={16} active={workspace === mode} />}
+                {mode === "design" && <RelayIcon name="design" size={16} active={workspace === mode} />}
                 {workspaceLabels[mode]}
               </button>
             ))}
@@ -2989,7 +2993,7 @@ function ChatWorkspace({
               {designMode && latestAssistantMessage?.id === message.id && latestDesignRequest && (
                 <div className="design-answer-actions">
                   <button className="secondary-button" onClick={() => onCreateDesignFromConversation?.(latestDesignRequest.content, message.content)} disabled={busy}>
-                    <Palette size={12} /> Turn this direction into a FigCraft task
+                    <RelayIcon name="design" size={16} /> Turn this direction into a FigCraft task
                   </button>
                 </div>
               )}
@@ -2998,7 +3002,7 @@ function ChatWorkspace({
         {designMode && designTasks.length > 0 && (
           <section className="design-queue-inline" aria-label="FigCraft design queue">
             <div className="design-queue-heading">
-              <div><Layers3 size={13} /><strong>Design queue</strong></div>
+              <div><RelayIcon name="queue" size={16} /><strong>Design queue</strong></div>
               <span>{queuePaused ? "Queue paused" : designTasks.length + " task" + (designTasks.length === 1 ? "" : "s")}</span>
               {queuePaused && <button className="secondary-button" onClick={onResumeDesignQueue} disabled={busy}>Resume queue</button>}
             </div>
@@ -3010,18 +3014,18 @@ function ChatWorkspace({
                 </div>
                 {item.status === "queued" || item.status === "blocked" || item.status === "awaiting_approval" ? (
                   <button className="secondary-button" onClick={() => onAuthorizeDesignTask?.(item)} disabled={busy || queuePaused}>
-                    <ShieldCheck size={11} /> {item.status === "awaiting_approval" ? "Review" : "Approve"}
+                    <RelayIcon name="approval" size={16} /> {item.status === "awaiting_approval" ? "Review" : "Approve"}
                   </button>
                 ) : item.status === "approved" ? (
                   <button className="primary-button" onClick={() => onRunDesignTask?.(item)} disabled={busy || !figcraftConnected}>
-                    <Palette size={11} /> Create in FigCraft
+                    <RelayIcon name="design" size={16} /> Create in FigCraft
                   </button>
                 ) : item.status === "running" ? (
-                  <span className="design-task-ready"><CircleDot size={11} /> FigCraft running</span>
+                  <span className="design-task-ready"><RelayIcon name="running" size={16} /> FigCraft running</span>
                 ) : item.status === "paused" ? (
                   <button className="secondary-button" onClick={onResumeDesignQueue} disabled={busy}>Resume</button>
                 ) : item.status === "done" ? (
-                  <span className="design-task-ready"><Check size={11} /> Design ready</span>
+                  <span className="design-task-ready"><RelayIcon name="complete" size={16} /> Design ready</span>
                 ) : (
                   <button className="secondary-button" onClick={() => onRetryDesignTask?.(item)} disabled={busy || !!item.hasRetry}>
                     {item.hasRetry ? "Retry queued" : "Queue again"}
@@ -3082,7 +3086,7 @@ function ChatWorkspace({
         )}
         {agentMode === "agent" && !runSession && (
           <div className="mode-warning">
-            <Shield size={14} />
+            <RelayIcon name="approval" size={16} />
             Agent mode requires your task approval before starting; ACP permission requests are shown separately.
           </div>
         )}
@@ -3094,6 +3098,7 @@ function ChatWorkspace({
             <button
               key={mode}
               className={agentMode === mode ? "agent-mode active" : "agent-mode"}
+              aria-pressed={agentMode === mode}
               onClick={() => onModeChange(mode)}
               title={
                 mode === "ask"
@@ -3103,9 +3108,9 @@ function ChatWorkspace({
                     : "Can request writes; approval required"
               }
             >
-              {mode === "ask" && <MessageSquare size={13} />}
-              {mode === "plan" && <Layers3 size={13} />}
-              {mode === "agent" && <Bot size={13} />}
+              {mode === "ask" && <RelayIcon name="ask" size={16} active={agentMode === mode} />}
+              {mode === "plan" && <RelayIcon name="plan" size={16} active={agentMode === mode} />}
+              {mode === "agent" && <RelayIcon name="agents" size={16} active={agentMode === mode} />}
               {mode[0].toUpperCase() + mode.slice(1)}
             </button>
           ))}
@@ -3155,18 +3160,18 @@ function ChatWorkspace({
             <div className="composer-actions">
               {agentMode !== "agent" && (
                 <button className="secondary-button" onClick={onStack} disabled={busy || !prompt.trim()} title={designMode ? "Add this brief as an approval-gated FigCraft task" : "Add this read-only prompt to the queue"}>
-                  <Layers3 size={12} /> {designMode ? "Create design task" : "Stack prompt"}
+                  <RelayIcon name="queue" size={16} /> {designMode ? "Create design task" : "Stack prompt"}
                 </button>
               )}
               {!designMode && (
                 <button className="secondary-button reviews-button" onClick={onStackWithReviews} disabled={busy || !prompt.trim() || agentMode !== "agent"} title={agentMode === "agent" ? "Stack an approval-gated implementation followed by code, UI, and security reviews" : "Switch to Agent mode to stack an implementation with reviews"}>
-                  <ShieldCheck size={13} />
+                  <RelayIcon name="queue" size={16} />
                   Stack + reviews
                 </button>
               )}
               <button className="primary-button" onClick={agentMode === "agent" ? onStack : onSendNow} disabled={busy || !prompt.trim() || (agentMode !== "agent" && (!!activeRunId || !!startingRunItemId))}>
                 <span>{agentMode === "agent" ? (designMode ? "Stack design task" : "Stack prompt") : "Send now"}</span>
-                {agentMode === "agent" ? <Layers3 size={13} /> : <Send size={13} />}
+                {agentMode === "agent" ? <RelayIcon name="queue" size={16} /> : <Send size={13} />}
               </button>
             </div>
           </div>
@@ -3228,7 +3233,7 @@ function AgentEventCard({
   if (event.kind === "plan") {
     return (
       <div className="agent-plan-card">
-        <div className="agent-event-heading"><Layers3 size={13} /><strong>Plan</strong></div>
+        <div className="agent-event-heading"><RelayIcon name="plan" size={16} /><strong>Plan</strong></div>
         <p>{event.text ?? "Plan details were not included."}</p>
       </div>
     );
@@ -3246,7 +3251,7 @@ function AgentEventCard({
     const restricted = mode !== "agent" && requiresWrite;
     return (
       <div className={restricted ? "agent-permission-card restricted" : "agent-permission-card"}>
-        <div className="agent-event-heading"><LockKeyhole size={13} /><strong>{restricted ? "Write request blocked" : "Approval needed"}</strong><span>{event.toolKind ?? event.toolName ?? "permission"}</span></div>
+        <div className="agent-event-heading"><RelayIcon name="approval" size={16} /><strong>{restricted ? "Write request blocked" : "Approval needed"}</strong><span>{event.toolKind ?? event.toolName ?? "permission"}</span></div>
         <h3>{event.title ?? event.toolName ?? "Agent permission"}</h3>
         <p>{event.text ?? "The provider requested permission to continue."}</p>
         {event.rawInput !== undefined && (
@@ -3376,7 +3381,7 @@ function QueuePanel({
       <div className="queue-header">
         <div>
           <div className="queue-title">
-            <h2>Prompt queue</h2>
+            <h2><RelayIcon name="queue" size={18} /> Prompt queue</h2>
             <span className="queue-count">{items.length}</span>
           </div>
           <p>Review the sequence before you run it.</p>
@@ -3389,7 +3394,7 @@ function QueuePanel({
             onClick={onTogglePause}
             disabled={queuePauseBusy}
           >
-            {queuePaused ? <Play size={12} /> : <Pause size={12} />}
+            <RelayIcon name={queuePaused ? "run" : "pause"} size={16} />
             {queuePauseBusy ? "Saving…" : queuePaused ? "Resume" : "Pause"}
           </button>
           <button className="icon-button subtle" aria-label="Close queue" onClick={onClose}>
@@ -3425,12 +3430,19 @@ function QueuePanel({
                 onClick={() => onSelect(item.id)}
               >
                 <div className={"queue-item-index " + item.kind}>
-                {item.status === "approved" || item.status === "ready" || item.status === "done" ? <Check size={13} /> : index + 1}
+                {item.status === "approved" || item.status === "ready"
+                  ? <RelayIcon name="approval" size={16} />
+                  : item.status === "done"
+                    ? <RelayIcon name="complete" size={16} />
+                    : index + 1}
                 </div>
                 <div className="queue-item-copy">
                   <strong>{item.title}</strong>
                   <span>
-                    <span className={"kind-chip " + item.kind}>{kindLabels[item.kind] ?? item.kind}</span>
+                    <span className={"kind-chip " + item.kind}>
+                      {queueKindIcons[item.kind] && <RelayIcon name={queueKindIcons[item.kind]!} size={16} />}
+                      {kindLabels[item.kind] ?? item.kind}
+                    </span>
                     <span>{statusLabels[item.status] ?? item.status}</span>
                   </span>
                 </div>
@@ -3440,7 +3452,7 @@ function QueuePanel({
                 <div className="queue-item-actions">
                   <button onClick={() => onMove(item, -1)} disabled={index === 0 || item.status !== "queued" || item.reviewBatchMember} title={item.reviewBatchMember ? "Generated review batch order is fixed" : "Move earlier"}><ArrowUp size={12} /></button>
                   <button onClick={() => onMove(item, 1)} disabled={index === items.length - 1 || item.status !== "queued" || item.reviewBatchMember} title={item.reviewBatchMember ? "Generated review batch order is fixed" : "Move later"}><ArrowDown size={12} /></button>
-                  <button onClick={() => onEdit(item)} disabled={item.status !== "queued"} title="Edit prompt"><SquarePen size={12} /></button>
+                  <button onClick={() => onEdit(item)} disabled={item.status !== "queued"} title="Edit prompt"><RelayIcon name="edit" size={16} /></button>
                   {item.mode === "agent" ? (
                     item.status === "queued" || item.status === "awaiting_approval" || item.status === "approved" || item.status === "ready" ? (
                       <button
@@ -3449,26 +3461,26 @@ function QueuePanel({
                         disabled={runInProgress || queuePaused}
                         title={item.status === "approved" || item.status === "ready" ? "Start the approved task." : "Review the task and approve before the agent starts."}
                       >
-                        <ShieldCheck size={12} />
+                        <RelayIcon name="approval" size={16} />
                         {item.status === "approved" || item.status === "ready" ? "Run approved" : "Review + run"}
                       </button>
                     ) : item.status === "running" ? (
-                      <button className="queue-run-action" disabled><Activity size={12} /> Running</button>
+                      <button className="queue-run-action" disabled><RelayIcon name="running" size={16} /> Running</button>
                     ) : item.status === "done" || item.status === "blocked" || item.status === "cancelled" ? (
-                      <button className="queue-run-action" onClick={() => onRetry(item)} disabled={item.hasRetry} title={item.hasRetry ? "A retry is already queued for this task" : "Create a fresh queued copy"}><RefreshCw size={12} /> {item.hasRetry ? "Retry queued" : "Queue again"}</button>
+                      <button className="queue-run-action" onClick={() => onRetry(item)} disabled={item.hasRetry} title={item.hasRetry ? "A retry is already queued for this task" : "Create a fresh queued copy"}><RelayIcon name="retry" size={16} /> {item.hasRetry ? "Retry queued" : "Queue again"}</button>
                     ) : (
-                      <button className="queue-run-action" disabled><LockKeyhole size={12} /> {statusLabels[item.status] ?? item.status}</button>
+                      <button className="queue-run-action" disabled><RelayIcon name="locked" size={16} /> {statusLabels[item.status] ?? item.status}</button>
                     )
                   ) : item.status === "queued" ? (
-                    <button className="queue-run-action" onClick={() => onRun(item)} disabled={runInProgress || queuePaused}>
-                      <BookOpenText size={12} /> Run read-only
+                    <button className="queue-run-action" onClick={() => onRun(item)} disabled={runInProgress || queuePaused} aria-label={"Run " + (item.mode === "plan" ? "Plan" : "Ask") + " read-only task: " + item.title}>
+                      <RelayIcon name={item.mode === "plan" ? "plan" : "ask"} size={16} /> Run read-only
                     </button>
                   ) : item.status === "running" ? (
-                    <button className="queue-run-action" disabled><Activity size={12} /> Running</button>
+                    <button className="queue-run-action" disabled><RelayIcon name="running" size={16} /> Running</button>
                   ) : item.status === "done" || item.status === "blocked" || item.status === "cancelled" ? (
-                    <button className="queue-run-action" onClick={() => onRetry(item)} disabled={item.hasRetry} title={item.hasRetry ? "A retry is already queued for this task" : "Create a fresh queued copy"}><RefreshCw size={12} /> {item.hasRetry ? "Retry queued" : "Queue again"}</button>
+                    <button className="queue-run-action" onClick={() => onRetry(item)} disabled={item.hasRetry} title={item.hasRetry ? "A retry is already queued for this task" : "Create a fresh queued copy"}><RelayIcon name="retry" size={16} /> {item.hasRetry ? "Retry queued" : "Queue again"}</button>
                   ) : (
-                    <button className="queue-run-action" disabled><LockKeyhole size={12} /> {statusLabels[item.status] ?? item.status}</button>
+                    <button className="queue-run-action" disabled><RelayIcon name="locked" size={16} /> {statusLabels[item.status] ?? item.status}</button>
                   )}
                   {(item.status === "queued" || item.status === "waiting") && (
                     <button className="queue-delete-action" onClick={() => onCancel(item)} title="Cancel queued prompt"><X size={12} /></button>
@@ -3482,7 +3494,7 @@ function QueuePanel({
           ))
         ) : (
           <div className="queue-empty">
-            <div className="queue-empty-icon"><Layers3 size={20} /></div>
+            <div className="queue-empty-icon"><RelayIcon name="queue" size={20} /></div>
             <strong>Your queue is clear</strong>
             <p>Stack implementation prompts and add code, UI, or security reviews after them.</p>
           </div>
@@ -3508,7 +3520,7 @@ function QueuePanel({
 
       <div className="queue-footer">
         <div className="queue-footer-note">
-          <Shield size={13} />
+          <RelayIcon name="approval" size={16} />
           <span>One task at a time. Agent tasks need approval before the provider starts.</span>
         </div>
         <button
@@ -3517,7 +3529,7 @@ function QueuePanel({
           onClick={onRunNext}
           title="Start the next queued task in order. Agent tasks stop for your approval."
         >
-          <Play size={14} />
+          <RelayIcon name="run" size={16} />
           {footerLabel}
         </button>
         <p>Ask, Plan, and review tasks run without write permissions. Tasks after this one wait.</p>
@@ -3611,7 +3623,7 @@ function DesignWorkspace({
     <div className="design-workspace">
       <div className="design-header">
         <div>
-          <div className="eyebrow"><Palette size={12} /> DESIGN MODE</div>
+          <div className="eyebrow"><RelayIcon name="design" size={16} /> DESIGN MODE</div>
           <h1>Design with FigCraft</h1>
           <p>Talk through the screen, review the brief, then approve a FigCraft action when it is ready.</p>
         </div>
@@ -3643,7 +3655,7 @@ function DesignWorkspace({
               <FigCraftResultView result={visibleResult} frameWidth={frameWidth} />
             ) : (
               <div className={"design-empty-frame " + frameWidth}>
-                <div className="design-empty-mark"><Palette size={21} /></div>
+                <div className="design-empty-mark"><RelayIcon name="design" size={22} /></div>
                 <h2>{figcraftToolResult && !resultBelongsToProject ? "Open a design task to see its preview" : "Your design will appear here"}</h2>
                 <p>Describe the screen in chat. After you approve a design task, Relay can send it to a supported FigCraft action and show the returned preview here.</p>
                 <button className="secondary-button" onClick={onOpenSettings}><Settings2 size={13} /> FigCraft settings</button>
@@ -3654,7 +3666,7 @@ function DesignWorkspace({
             <span><LockKeyhole size={12} /> {resultTask ? "Result from " + resultTask.title : "Local FigCraft MCP · approval required"}</span>
             {handoffAvailable && (
               <button className="secondary-button" onClick={onCreateHandoff} disabled={busy}>
-                <Code2 size={12} /> Send design to implementation
+                <RelayIcon name="ide" size={16} /> Send design to implementation
               </button>
             )}
           </div>
@@ -3887,60 +3899,15 @@ function WelcomeScreen({ onOpenProject, busy }: { onOpenProject: () => void; bus
         <div className="welcome-local-note"><LockKeyhole size={12} /> Projects stay on your device until you choose a provider.</div>
       </div>
       <div className="welcome-features">
-        <div><MessageSquare size={16} /><span><strong>Ask, Plan, Agent</strong><small>Keep read-only work separate from approved changes.</small></span></div>
-        <div><Layers3 size={16} /><span><strong>Prompt queue</strong><small>Stack implementation, code, UI, and security reviews.</small></span></div>
-        <div><BookOpenText size={16} /><span><strong>Personal memory</strong><small>Keep global and project notes in Markdown.</small></span></div>
-        <div><Palette size={16} /><span><strong>Design mode</strong><small>Connect FigCraft for visual work and handoff.</small></span></div>
+        <div><RelayIcon name="ask" size={16} /><span><strong>Ask, Plan, Agent</strong><small>Keep read-only work separate from approved changes.</small></span></div>
+        <div><RelayIcon name="queue" size={16} /><span><strong>Prompt queue</strong><small>Stack implementation, code, UI, and security reviews.</small></span></div>
+        <div><RelayIcon name="memory" size={16} /><span><strong>Personal memory</strong><small>Keep global and project notes in Markdown.</small></span></div>
+        <div><RelayIcon name="design" size={16} /><span><strong>Design mode</strong><small>Connect FigCraft for visual work and handoff.</small></span></div>
       </div>
     </div>
   );
 }
 
-const relayIconNames: RelayIconName[] = [
-  "hybrid", "chat", "ide", "design", "files", "search", "git",
-  "memory", "agents", "queue", "code-review", "ui-review", "security-review", "approval",
-];
-
-function RelayIconPreview() {
-  const [iconSize, setIconSize] = useState<16 | 18 | 24>(18);
-  const [active, setActive] = useState(false);
-  return (
-    <section className="settings-section icon-preview-section" aria-labelledby="icon-preview-title">
-      <div className="settings-section-heading">
-        <div><RelayIcon name="design" size={16} /><h3 id="icon-preview-title">Relay icon family</h3></div>
-        <span className="preview-only-pill">Preview only</span>
-      </div>
-      <p>Original stroke icons designed for Relay. Live workspace controls keep their current icons until you approve this preview.</p>
-      <div className="icon-preview-controls">
-        <div className="device-switch" aria-label="Preview icon size">
-          {([16, 18, 24] as const).map((size) => (
-            <button key={size} className={iconSize === size ? "active" : ""} aria-pressed={iconSize === size} onClick={() => setIconSize(size)}>{size}px</button>
-          ))}
-        </div>
-        <button className={active ? "icon-state-toggle active" : "icon-state-toggle"} aria-pressed={active} onClick={() => setActive((value) => !value)}>
-          {active ? "Active state" : "Inactive state"}
-        </button>
-      </div>
-      <div className="relay-icon-preview-grid">
-        {relayIconNames.map((name) => (
-          <div className="relay-icon-preview-card" key={name}>
-            <span className="relay-icon-preview-sample">
-              <RelayIcon name={name} size={iconSize} active={active} />
-            </span>
-            <strong>{name.replace(/-/g, " ")}</strong>
-            <small>{iconSize}px · {active ? "active" : "inactive"}</small>
-          </div>
-        ))}
-      </div>
-      <div className="icon-size-reference" aria-label="Icon size scale">
-        <span>Scale</span>
-        {[16, 18, 24].map((size) => (
-          <span key={size} className="icon-size-swatch"><RelayIcon name="design" size={size} /> {size}px</span>
-        ))}
-      </div>
-    </section>
-  );
-}
 
 function SettingsDialog({
   project,
@@ -4115,7 +4082,6 @@ function SettingsDialog({
             )}
           </details>
 
-          <RelayIconPreview />
         </div>
         <footer className="dialog-footer">
           <span className="settings-footer-note"><LockKeyhole size={12} /> Settings stay on this device</span>
@@ -4198,7 +4164,7 @@ function ApprovalDialog({
   return (
     <div className="modal-backdrop" role="presentation">
       <section className="approval-dialog" role="dialog" aria-modal="true" aria-labelledby="approval-title">
-        <div className="approval-icon"><ShieldCheck size={20} /></div>
+        <div className="approval-icon"><RelayIcon name="approval" size={20} /></div>
         <div className="eyebrow">{purpose === "figcraft" ? "FIGCRAFT APPROVAL" : "RUN APPROVAL"}</div>
         <h2 id="approval-title">{purpose === "figcraft" ? "Approve FigCraft access" : "Review this agent task"}</h2>
         <p className="approval-task-title">{item.title}</p>
@@ -4208,7 +4174,7 @@ function ApprovalDialog({
         <div className="approval-scope">
           <span><Folder size={13} /> Project scope</span>
           <span><LockKeyhole size={13} /> Provider credentials stay with its own CLI</span>
-          <span><Shield size={13} /> {purpose === "figcraft" ? "Every FigCraft action remains scoped to the saved project roots" : "Relay waits for this task approval before starting the provider"}</span>
+          <span><RelayIcon name="approval" size={16} /> {purpose === "figcraft" ? "Every FigCraft action remains scoped to the saved project roots" : "Relay waits for this task approval before starting the provider"}</span>
         </div>
         <div className="approval-prompt">{item.prompt}</div>
         <div className="dialog-footer">
@@ -4236,7 +4202,7 @@ function QueueEditDialog({
       <section className="queue-edit-dialog" role="dialog" aria-modal="true" aria-labelledby="queue-edit-title">
         <header className="dialog-header">
           <div>
-            <div className="eyebrow"><Layers3 size={12} /> PROMPT QUEUE</div>
+            <div className="eyebrow"><RelayIcon name="queue" size={16} /> PROMPT QUEUE</div>
             <h2 id="queue-edit-title">Edit queued prompt</h2>
           </div>
           <button className="icon-button subtle" aria-label="Close editor" onClick={onClose}><X size={16} /></button>

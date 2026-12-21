@@ -628,22 +628,17 @@ kbd { padding: 1px 4px; border: 1px solid #424242; border-radius: 3px; color: #8
 .advanced-tool-form { display: flex; flex-direction: column; gap: 8px; }
 .advanced-tool-form > small { color: #8b9299; font-size: 7px; line-height: 1.5; }
 .advanced-tool-form .secondary-button { align-self: flex-start; min-height: 26px; }
-.icon-preview-section { background: #222529; }
-.icon-preview-section .settings-section-heading > div { color: #9fc6e4; }
-.preview-only-pill { padding: 3px 6px; border: 1px solid #4c422e; border-radius: 9px; color: #ceb978; background: #2b281f; font-size: 7px; letter-spacing: .03em; text-transform: uppercase; }
-.icon-preview-controls { display: flex; align-items: center; gap: 8px; }
-.icon-state-toggle { min-height: 24px; padding: 0 8px; border: 1px solid #42464a; border-radius: 4px; background: #202327; color: #a9afb4; font-size: 8px; }
-.icon-state-toggle.active { border-color: #386749; color: #a7d5ad; background: #1f2c24; }
-.relay-icon-preview-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 5px; }
-.relay-icon-preview-card { min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 7px 4px; border: 1px solid #34383c; border-radius: 5px; background: #1c1e21; text-align: center; }
-.relay-icon-preview-sample { width: 34px; height: 34px; display: grid; place-items: center; border: 1px solid #3b4045; border-radius: 5px; color: #9aa6b1; background: #25292d; }
 .relay-icon { flex: none; transition: color .14s ease, opacity .14s ease; }
 .relay-icon.active { color: #75beff; }
-.relay-icon-preview-card strong { max-width: 100%; overflow: hidden; color: #c9ced3; font-size: 7px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; text-transform: capitalize; }
-.relay-icon-preview-card small { color: #818990; font-size: 6px; }
-.icon-size-reference { display: flex; align-items: center; gap: 10px; padding-top: 6px; border-top: 1px solid #34383c; color: #818991; font-size: 7px; }
-.icon-size-swatch { display: inline-flex; align-items: center; gap: 4px; color: #a8afb6; }
-.icon-size-swatch .relay-icon { color: #8ea5b6; }
+.workspace-tab .relay-icon { width: 16px; height: 16px; }
+.agent-mode .relay-icon { width: 16px; height: 16px; }
+.queue-title h2 { display: inline-flex; align-items: center; gap: 6px; }
+.queue-title h2 .relay-icon { color: #9baebe; }
+.kind-chip { display: inline-flex; align-items: center; gap: 4px; }
+.kind-chip .relay-icon { width: 16px; height: 16px; color: #a8becf; }
+.queue-item-actions .relay-icon { flex: none; }
+.agent-event-heading .relay-icon { flex: none; color: #a8c8e1; }
+.approval-icon .relay-icon { color: #d1bd80; }
 .settings-dialog > .dialog-footer { flex: none; align-items: center; justify-content: space-between; border-top: 1px solid #373a3d; }
 .settings-footer-note { display: inline-flex; align-items: center; gap: 5px; color: #838b93; font-size: 8px; }
 @media (max-width: 1260px) {
