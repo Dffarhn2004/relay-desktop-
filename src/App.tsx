@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
@@ -23,6 +23,7 @@ import {
   Keyboard,
   KeyRound,
   LockKeyhole,
+  Minus,
   Palette,
   PanelLeftClose,
   PanelRightClose,
@@ -38,6 +39,7 @@ import {
   TerminalSquare,
   Trash2,
   X,
+  ZoomIn,
 } from "lucide-react";
 import { friendlyError, invoke } from "./bridge";
 import TerminalPanel from "./components/TerminalPanel";
@@ -71,6 +73,26 @@ type ActivityView = "explorer" | "search" | "git" | "memory" | "agents";
 type EditorLayoutSnapshot = { openTabs: string[]; selectedFile: string | null };
 type PaletteCommand = { label: string; detail: string; shortcut: string; dismiss?: boolean; run: () => void };
 const CodeEditor = lazy(() => import("./components/CodeEditor"));
+
+const UI_ZOOM_KEY = "relay.ui-zoom";
+const UI_ZOOM_MIN = 0.8;
+const UI_ZOOM_MAX = 1.5;
+const UI_ZOOM_STEP = 0.1;
+const UI_ZOOM_DEFAULT = 1;
+const TERMINAL_BASE_FONT_SIZE = 13;
+
+function clampUiZoom(value: number) {
+  return Math.min(UI_ZOOM_MAX, Math.max(UI_ZOOM_MIN, Math.round(value * 10) / 10));
+}
+
+function readUiZoom(): number {
+  try {
+    const saved = Number(localStorage.getItem(UI_ZOOM_KEY));
+    return Number.isFinite(saved) && saved > 0 ? clampUiZoom(saved) : UI_ZOOM_DEFAULT;
+  } catch {
+    return UI_ZOOM_DEFAULT;
+  }
+}
 
 function readEditorLayout(projectId: string): EditorLayoutSnapshot {
   try {
@@ -232,6 +254,7 @@ function App() {
   const [sidePanelOpen, setSidePanelOpen] = useState(true);
   const [queuePanelOpen, setQueuePanelOpen] = useState(true);
   const [terminalOpen, setTerminalOpen] = useState(true);
+  const [uiZoom, setUiZoom] = useState(readUiZoom);
   const [paletteMode, setPaletteMode] = useState<"files" | "commands" | "help" | null>(null);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [editorFocusRequest, setEditorFocusRequest] = useState(0);
@@ -251,6 +274,22 @@ function App() {
   const dirtyTabs = openTabs.filter((path) => fileContents[path] !== savedFileContents[path]);
   const editorLayoutLoading = Boolean(activeProject && editorLayoutReadyProjectId !== activeProject.id && !editorLayoutError);
   const providerReady = isProviderAuthenticated(providers.find((item) => item.id === provider));
+  const uiZoomPercent = Math.round(uiZoom * 100);
+  const terminalFontSize = Math.round(TERMINAL_BASE_FONT_SIZE * uiZoom);
+
+  // Layout effect so the root font-size is applied before child effects (xterm fit) measure.
+  useLayoutEffect(() => {
+    document.documentElement.style.fontSize = uiZoomPercent + "%";
+    try {
+      localStorage.setItem(UI_ZOOM_KEY, String(uiZoom));
+    } catch {
+      // Zoom still applies for this session when storage is unavailable.
+    }
+  }, [uiZoom, uiZoomPercent]);
+
+  const zoomIn = useCallback(() => setUiZoom((zoom) => clampUiZoom(zoom + UI_ZOOM_STEP)), []);
+  const zoomOut = useCallback(() => setUiZoom((zoom) => clampUiZoom(zoom - UI_ZOOM_STEP)), []);
+  const resetZoom = useCallback(() => setUiZoom(UI_ZOOM_DEFAULT), []);
 
   const updateFileContent = useCallback((value: string) => {
     if (!selectedFile || projectTransitioningRef.current || editorLayoutReadyProjectId !== activeProject?.id) return;
@@ -1514,6 +1553,9 @@ function App() {
     { label: "Switch to IDE", detail: "Show the traditional editor workspace", shortcut: "Alt+3", run: () => setWorkspace("ide") },
     { label: "Switch to Design", detail: "Open the FigCraft design workspace", shortcut: "Alt+4", run: () => setWorkspace("design") },
     { label: "Toggle terminal", detail: "Show or hide the integrated terminal", shortcut: "Ctrl+`", run: () => setTerminalOpen((open) => !open) },
+    { label: "Zoom in", detail: "Make text and the interface larger (" + uiZoomPercent + "%)", shortcut: "Ctrl+=", dismiss: false, run: zoomIn },
+    { label: "Zoom out", detail: "Make text and the interface smaller (" + uiZoomPercent + "%)", shortcut: "Ctrl+-", dismiss: false, run: zoomOut },
+    { label: "Reset zoom", detail: "Return the view to 100%", shortcut: "Ctrl+0", run: resetZoom },
     { label: "Open project folder", detail: "Choose a local project folder", shortcut: "", run: () => void openProject() },
     { label: "Show Explorer", detail: "Browse project files", shortcut: "", run: () => { setActivity("explorer"); setSidePanelOpen(true); } },
     { label: "Show Search", detail: "Search text in the active project", shortcut: "", run: () => { setActivity("search"); setSidePanelOpen(true); } },
@@ -1532,6 +1574,23 @@ function App() {
         event.preventDefault();
         closePalette();
         return;
+      }
+      if (event.ctrlKey && !event.altKey && !event.metaKey) {
+        if (event.key === "=" || event.key === "+" || event.code === "NumpadAdd") {
+          event.preventDefault();
+          zoomIn();
+          return;
+        }
+        if (event.key === "-" || event.key === "_" || event.code === "NumpadSubtract") {
+          event.preventDefault();
+          zoomOut();
+          return;
+        }
+        if (event.key === "0" || event.code === "Numpad0") {
+          event.preventDefault();
+          resetZoom();
+          return;
+        }
       }
       if (paletteMode || memoryOpen || approvalItem || editingQueueItem) return;
 
@@ -1634,6 +1693,9 @@ function App() {
     selectedFile,
     startingRunItemId,
     toggleQueuePause,
+    zoomIn,
+    zoomOut,
+    resetZoom,
   ]);
 
   return (
@@ -1775,6 +1837,14 @@ function App() {
                 local project
               </span>
             )}
+            <ZoomControl
+              percent={uiZoomPercent}
+              canZoomIn={uiZoom < UI_ZOOM_MAX}
+              canZoomOut={uiZoom > UI_ZOOM_MIN}
+              onZoomIn={zoomIn}
+              onZoomOut={zoomOut}
+              onReset={resetZoom}
+            />
             <button className="top-button" onClick={openProject} disabled={busy}>
               <Plus size={14} />
               Open folder
@@ -1867,6 +1937,7 @@ function App() {
                   onContentChange={updateFileContent}
                   onSave={saveFile}
                   onToggleTerminal={() => setTerminalOpen((open) => !open)}
+                  terminalFontSize={terminalFontSize}
                 />
               </div>
             )}
@@ -1961,6 +2032,12 @@ function App() {
           onRefresh={refreshFigcraft}
           onSaveRoots={saveFigcraftRoots}
           onRunFigcraftTool={runFigcraftTool}
+          zoomPercent={uiZoomPercent}
+          canZoomIn={uiZoom < UI_ZOOM_MAX}
+          canZoomOut={uiZoom > UI_ZOOM_MIN}
+          onZoomIn={zoomIn}
+          onZoomOut={zoomOut}
+          onResetZoom={resetZoom}
           onClose={() => setSettingsOpen(false)}
         />
       )}
@@ -2019,6 +2096,36 @@ function App() {
   );
 }
 
+function ZoomControl({
+  percent,
+  canZoomIn,
+  canZoomOut,
+  onZoomIn,
+  onZoomOut,
+  onReset,
+}: {
+  percent: number;
+  canZoomIn: boolean;
+  canZoomOut: boolean;
+  onZoomIn: () => void;
+  onZoomOut: () => void;
+  onReset: () => void;
+}) {
+  return (
+    <div className="zoom-control" role="group" aria-label="View zoom">
+      <button onClick={onZoomOut} disabled={!canZoomOut} title="Zoom out (Ctrl+-)" aria-label="Zoom out">
+        <Minus size={13} />
+      </button>
+      <button className="zoom-reset" onClick={onReset} title="Reset view (Ctrl+0)" aria-label={"Zoom " + percent + "%, reset to 100%"}>
+        {percent}%
+      </button>
+      <button onClick={onZoomIn} disabled={!canZoomIn} title="Zoom in (Ctrl+=)" aria-label="Zoom in">
+        <Plus size={13} />
+      </button>
+    </div>
+  );
+}
+
 function CommandPalette({
   mode,
   query,
@@ -2058,6 +2165,9 @@ function CommandPalette({
     { keys: "Alt+3", label: "Switch to IDE workspace" },
     { keys: "Alt+4", label: "Switch to Design workspace" },
     { keys: "Ctrl+`", label: "Toggle the integrated terminal" },
+    { keys: "Ctrl+= / Ctrl++", label: "Zoom in (larger text and interface)" },
+    { keys: "Ctrl+-", label: "Zoom out (smaller text and interface)" },
+    { keys: "Ctrl+0", label: "Reset zoom to 100%" },
     { keys: "Ctrl+S", label: "Save the active file" },
     { keys: "Ctrl+W", label: "Close the active editor tab" },
     { keys: "Ctrl+Tab", label: "Select the next editor tab" },
@@ -2800,6 +2910,7 @@ function EditorPane({
   onContentChange,
   onSave,
   onToggleTerminal,
+  terminalFontSize,
 }: {
   project: Project;
   selectedFile: string | null;
@@ -2821,6 +2932,7 @@ function EditorPane({
   onContentChange: (content: string) => void;
   onSave: () => void;
   onToggleTerminal: () => void;
+  terminalFontSize: number;
 }) {
   const editorPaneRef = useRef<HTMLElement | null>(null);
 
@@ -2903,7 +3015,7 @@ function EditorPane({
           <span className="terminal-project-path">{displayProjectPath(project.path)}</span>
           <button className="bottom-close" aria-label={terminalOpen ? "Hide terminal panel" : "Show terminal panel"} title={terminalOpen ? "Hide terminal · Ctrl+`" : "Show terminal · Ctrl+`"} onClick={onToggleTerminal}><ChevronDown size={13} /></button>
         </div>
-        <TerminalPanel projectId={project.id} projectName={project.name} />
+        <TerminalPanel projectId={project.id} projectName={project.name} fontSize={terminalFontSize} />
       </div>
     </section>
   );
@@ -3921,6 +4033,12 @@ function SettingsDialog({
   onRefresh,
   onSaveRoots,
   onRunFigcraftTool,
+  zoomPercent,
+  canZoomIn,
+  canZoomOut,
+  onZoomIn,
+  onZoomOut,
+  onResetZoom,
   onClose,
 }: {
   project: Project | null;
@@ -3941,6 +4059,12 @@ function SettingsDialog({
     toolName: string,
     argumentsObject: Record<string, unknown>,
   ) => Promise<FigCraftToolResult | null>;
+  zoomPercent: number;
+  canZoomIn: boolean;
+  canZoomOut: boolean;
+  onZoomIn: () => void;
+  onZoomOut: () => void;
+  onResetZoom: () => void;
   onClose: () => void;
 }) {
   const [readRoot, setReadRoot] = useState(figcraftRoots?.readRoot ?? "");
@@ -4011,6 +4135,23 @@ function SettingsDialog({
           <button className="icon-button subtle" aria-label="Close settings" onClick={onClose}><X size={16} /></button>
         </header>
         <div className="settings-scroll">
+          <section className="settings-section" aria-labelledby="view-settings-title">
+            <div className="settings-section-heading">
+              <div><ZoomIn size={15} /><h3 id="view-settings-title">View / Zoom</h3></div>
+            </div>
+            <p>Scales text, the editor, and the terminal. Saved on this device.</p>
+            <div className="settings-zoom-row">
+              <span>Interface zoom (Ctrl+= / Ctrl+- / Ctrl+0)</span>
+              <ZoomControl
+                percent={zoomPercent}
+                canZoomIn={canZoomIn}
+                canZoomOut={canZoomOut}
+                onZoomIn={onZoomIn}
+                onZoomOut={onZoomOut}
+                onReset={onResetZoom}
+              />
+            </div>
+          </section>
           <section className="settings-section figcraft-settings-section" aria-labelledby="figcraft-settings-title">
             <div className="settings-section-heading">
               <div><KeyRound size={15} /><h3 id="figcraft-settings-title">FigCraft connection</h3></div>
