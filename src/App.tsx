@@ -3472,7 +3472,7 @@ function QueuePanel({
                       <button className="queue-run-action" disabled><RelayIcon name="locked" size={16} /> {statusLabels[item.status] ?? item.status}</button>
                     )
                   ) : item.status === "queued" ? (
-                    <button className="queue-run-action" onClick={() => onRun(item)} disabled={runInProgress || queuePaused} aria-label={item.mode === "plan" ? "Run Plan read-only task" : "Run Ask read-only task"}>
+                    <button className="queue-run-action" onClick={() => onRun(item)} disabled={runInProgress || queuePaused} aria-label={"Run " + (item.mode === "plan" ? "Plan" : "Ask") + " read-only task: " + item.title}>
                       <RelayIcon name={item.mode === "plan" ? "plan" : "ask"} size={16} /> Run read-only
                     </button>
                   ) : item.status === "running" ? (
