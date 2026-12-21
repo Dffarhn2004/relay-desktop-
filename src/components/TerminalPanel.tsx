@@ -124,9 +124,17 @@ export default function TerminalPanel({
         terminal.focus();
         terminal.onData((data) => {
           if (!activeSessionId) return;
-          void invoke("write_terminal", { sessionId: activeSessionId, data }).catch((value) => {
-            if (!disposed) setError(friendlyError(value));
-          });
+          // The backend accepts at most 8 KB per write, so split large pastes.
+          const chunks = data.match(/[\s\S]{1,2000}/gu) ?? [];
+          void (async () => {
+            try {
+              for (const chunk of chunks) {
+                await invoke("write_terminal", { sessionId: activeSessionId, data: chunk });
+              }
+            } catch (value) {
+              if (!disposed) setError(friendlyError(value));
+            }
+          })();
         });
         window.addEventListener("resize", onResize);
       } catch (value) {

@@ -378,6 +378,8 @@ kbd { padding: 1px 4px; border: 1px solid #424242; border-radius: 3px; color: #8
 .provider-card strong { color: #d2d2d2; font-size: 9px; font-weight: 500; }
 .provider-card small { overflow: hidden; color: #858585; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
 .tiny-state { padding: 3px 5px; border: 1px solid #444; border-radius: 8px; color: #999; font-size: 7px; }
+.tiny-state.action { background: transparent; cursor: pointer; }
+.tiny-state.action:hover { border-color: #6d8fb0; color: #cfe3f5; }
 .tiny-state.ready { border-color: #35513b; color: #9ed1a4; }
 .integration-card { padding: 9px; border: 1px solid #403b31; border-radius: 6px; background: #27241e; }
 .integration-heading { display: flex; align-items: center; gap: 7px; color: #d4c496; }

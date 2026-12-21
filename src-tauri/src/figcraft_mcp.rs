@@ -145,7 +145,7 @@ fn safe_relative_root(project_root: &Path, relative: &str) -> Result<PathBuf, St
         return Err("The saved FigCraft root is too long".into());
     }
     let root = if relative.trim() == "." {
-        project_root.to_path_buf()
+        return Err("FigCraft roots cannot be the whole project. Reconnect to use the design folder.".into());
     } else {
         if is_excluded_root(Path::new(relative)) {
             return Err("FigCraft roots cannot include secret or generated folders".into());
@@ -358,9 +358,19 @@ fn bounded_tools(tools: Vec<rmcp::model::Tool>) -> Result<(Vec<FigCraftMcpTool>,
 }
 
 async fn fetch_tools(client: &RunningService<RoleClient, ()>) -> Result<Vec<rmcp::model::Tool>, String> {
+    fetch_tools_from_peer(client.peer()).await
+}
+
+async fn sessions_lock_remove(project_id: &str) -> Option<ConnectedSession> {
+    sessions().lock().await.remove(project_id)
+}
+
+async fn fetch_tools_from_peer(
+    peer: &rmcp::service::Peer<RoleClient>,
+) -> Result<Vec<rmcp::model::Tool>, String> {
     let merged = timeout(
         REQUEST_TIMEOUT,
-        client.peer().list_all_tools_with_max_pages(MAX_TOOL_PAGES),
+        peer.list_all_tools_with_max_pages(MAX_TOOL_PAGES),
     )
     .await
     .map_err(|_| "FigCraft MCP tool discovery timed out".to_string())?
@@ -399,6 +409,7 @@ pub async fn connect_figcraft(
     state: State<'_, AppState>,
 ) -> Result<FigCraftMcpStatus, String> {
     let executable = resolve_cli_for_state(&state, executable_path.as_deref())?;
+    crate::providers::ensure_default_figcraft_roots(&state, &project_id)?;
     let roots = scoped_roots(&state, &project_id)?;
     // Recheck the project folder immediately before passing its roots to the
     // child process. The path is still subject to normal filesystem TOCTOU.
@@ -603,7 +614,38 @@ fn require_approved_queue_item(
     {
         return Err("FigCraft tool calls require an approved Design task for this project".into());
     }
+    if !approval_is_fresh(approved_at.as_deref(), chrono::Utc::now()) {
+        return Err("This FigCraft approval expired. Approve the Design task again.".into());
+    }
     Ok(())
+}
+
+const APPROVAL_MAX_AGE_MINUTES: i64 = 15;
+
+/// A FigCraft approval is short-lived so an old, unused Approve cannot be used
+/// later to call arbitrary tools.
+fn approval_is_fresh(approved_at: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let Some(text) = approved_at else { return false };
+    let Ok(approved) = chrono::DateTime::parse_from_rfc3339(text) else { return false };
+    let age = now.signed_duration_since(approved.with_timezone(&chrono::Utc));
+    age >= chrono::Duration::zero() - chrono::Duration::minutes(1)
+        && age <= chrono::Duration::minutes(APPROVAL_MAX_AGE_MINUTES)
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[test]
+    fn approval_expires_after_fifteen_minutes() {
+        let now = chrono::Utc::now();
+        let fresh = (now - chrono::Duration::minutes(5)).to_rfc3339();
+        let stale = (now - chrono::Duration::minutes(20)).to_rfc3339();
+        assert!(approval_is_fresh(Some(&fresh), now));
+        assert!(!approval_is_fresh(Some(&stale), now));
+        assert!(!approval_is_fresh(None, now));
+        assert!(!approval_is_fresh(Some("not a date"), now));
+    }
 }
 
 /// Invoke one advertised FigCraft MCP tool. Every tool call requires an
@@ -650,24 +692,30 @@ pub async fn call_figcraft_mcp_tool(
         }
         return Err("Connect FigCraft MCP for this project before calling a tool".into());
     }
-    let session = sessions.get(&project_id).expect("current session exists");
-    let available_tools = fetch_tools(&session.client).await?;
+    // Clone the peer and release the global session lock so a slow tool call
+    // does not block status checks or other projects.
+    let peer = sessions
+        .get(&project_id)
+        .expect("current session exists")
+        .client
+        .peer()
+        .clone();
+    drop(sessions);
+    let available_tools = fetch_tools_from_peer(&peer).await?;
     if !available_tools.iter().any(|tool| tool.name == tool_name) {
         return Err("The requested tool is not advertised by this project's FigCraft MCP endpoint".into());
     }
 
     let response = match timeout(
         REQUEST_TIMEOUT,
-        session
-            .client
-            .call_tool(CallToolRequestParams::new(tool_name).with_arguments(args)),
+        peer.call_tool(CallToolRequestParams::new(tool_name).with_arguments(args)),
     )
     .await
     {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => return Err(format!("FigCraft tool call failed: {error}")),
         Err(_) => {
-            if let Some(mut expired) = sessions.remove(&project_id) {
+            if let Some(mut expired) = sessions_lock_remove(&project_id).await {
                 close_client(&mut expired.client).await;
             }
             return Err("FigCraft tool call timed out; Relay closed its MCP session. The design operation's outcome is unknown, so inspect FigCraft before retrying.".into());

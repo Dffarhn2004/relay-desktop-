@@ -191,10 +191,17 @@ pub fn is_excluded_root(relative: &Path) -> bool {
 
 pub fn is_sensitive_name(name: &str) -> bool {
     let name = name.to_lowercase();
+    // Names that only mention "secret"/"credential" are protected when they look
+    // like data or config files, not when they are source code (SecretsPanel.tsx).
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension).unwrap_or("");
+    let data_like = matches!(
+        extension,
+        "" | "json" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "txt" | "env"
+            | "properties" | "xml" | "csv" | "kdbx" | "db" | "sqlite" | "enc"
+    );
     name == ".env"
         || name.starts_with(".env.")
-        || name.contains("credential")
-        || name.contains("secret")
+        || (data_like && (name.contains("credential") || name.contains("secret")))
         || name == "id_rsa"
         || name == "id_ed25519"
         || name.ends_with(".pem")
@@ -203,6 +210,58 @@ pub fn is_sensitive_name(name: &str) -> bool {
         || name.ends_with(".key")
         || name == "token"
         || name == "tokens.json"
+}
+
+/// True when a provider tool-call payload names a hidden or sensitive project
+/// path (for example `.env` or `.git/config`). Only path-like keys are checked,
+/// so ordinary prompt text is never mistaken for a path.
+pub fn value_touches_sensitive_path(value: &serde_json::Value) -> bool {
+    fn path_is_sensitive(text: &str) -> bool {
+        let text = text.strip_prefix("file://").unwrap_or(text);
+        let components: Vec<String> = text
+            .split(|character| character == '/' || character == '\\')
+            .filter(|part| !part.is_empty() && *part != "." && *part != "..")
+            .map(|part| part.to_lowercase())
+            .collect();
+        let Some((last, parents)) = components.split_last() else {
+            return false;
+        };
+        parents.iter().any(|part| is_hidden_directory_name(part))
+            || is_hidden_directory_name(last)
+            || is_sensitive_name(last)
+    }
+    fn walk(value: &serde_json::Value, in_path_key: bool) -> bool {
+        match value {
+            serde_json::Value::String(text) => in_path_key && path_is_sensitive(text),
+            serde_json::Value::Array(items) => items.iter().any(|item| walk(item, in_path_key)),
+            serde_json::Value::Object(map) => map.iter().any(|(key, item)| {
+                let key = key.to_lowercase();
+                let path_like = matches!(
+                    key.as_str(),
+                    "path" | "paths" | "file" | "files" | "filepath" | "file_path"
+                        | "filename" | "uri" | "locations" | "target" | "source" | "destination"
+                );
+                walk(item, in_path_key || path_like)
+            }),
+            _ => false,
+        }
+    }
+    walk(value, false)
+}
+
+/// AWS access key IDs (`AKIA` + 16 upper-case letters/digits) and Google API
+/// keys (`AIza` + 35 URL-safe characters). Matching the real shape, case
+/// sensitively, avoids flagging ordinary words such as "Nakia".
+fn contains_cloud_key_shape(content: &str) -> bool {
+    fn has_shape(content: &str, prefix: &str, length: usize, allowed: fn(char) -> bool) -> bool {
+        content.match_indices(prefix).any(|(index, _)| {
+            let rest = &content[index + prefix.len()..];
+            let body: Vec<char> = rest.chars().take(length).collect();
+            body.len() == length && body.iter().all(|character| allowed(*character))
+        })
+    }
+    has_shape(content, "AKIA", 16, |c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        || has_shape(content, "AIza", 35, |c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 pub fn contains_high_confidence_secret(content: &str) -> bool {
@@ -219,12 +278,13 @@ pub fn contains_high_confidence_secret(content: &str) -> bool {
         "sk-live-",
         "sk_live_",
         "rk_live_",
-        "akia",
-        "aiza",
         "xoxb-",
         "xoxb_",
     ];
     if token_markers.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+    if contains_cloud_key_shape(content) {
         return true;
     }
 
@@ -369,6 +429,32 @@ mod tests {
         assert!(contains_high_confidence_secret("const API_KEY = \\\"private-value\\\""));
         assert!(!contains_high_confidence_secret("API_KEY=process.env.API_KEY"));
         assert!(!contains_high_confidence_secret("const label = \\\"public demo\\\""));
+    }
+
+    #[test]
+    fn secret_scanner_matches_real_key_shapes_only() {
+        assert!(contains_high_confidence_secret("id = AKIAABCDEFGHIJKLMNOP"));
+        assert!(contains_high_confidence_secret("k = AIzaSyA1234567890abcdefghijklmnopqrstuv"));
+        assert!(!contains_high_confidence_secret("Nakia and Malaikia met Aizawa"));
+    }
+
+    #[test]
+    fn source_files_named_after_secrets_are_not_hidden() {
+        assert!(is_sensitive_name("secrets.json"));
+        assert!(is_sensitive_name("credentials"));
+        assert!(!is_sensitive_name("SecretsPanel.tsx"));
+        assert!(!is_sensitive_name("credential_form.rs"));
+        assert!(is_sensitive_name("server.key"));
+    }
+
+    #[test]
+    fn provider_payloads_naming_secret_paths_are_detected() {
+        use serde_json::json;
+        assert!(value_touches_sensitive_path(&json!({"rawInput": {"path": "C:\\proj\\.env"}})));
+        assert!(value_touches_sensitive_path(&json!({"locations": [{"path": "/p/.git/config"}]})));
+        assert!(value_touches_sensitive_path(&json!({"file_path": "keys/server.pem"})));
+        assert!(!value_touches_sensitive_path(&json!({"rawInput": {"path": "src/App.tsx"}})));
+        assert!(!value_touches_sensitive_path(&json!({"rawInput": {"command": "echo .env"}})));
     }
 
     #[test]

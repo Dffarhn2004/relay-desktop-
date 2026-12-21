@@ -67,6 +67,7 @@ pub fn run() {
             queue::set_queue_paused,
             queue::retry_queue_item,
             providers::discover_providers,
+            providers::start_provider_login,
             providers::get_figcraft_roots,
             providers::configure_figcraft_roots,
             figcraft_mcp::get_figcraft_mcp_status,

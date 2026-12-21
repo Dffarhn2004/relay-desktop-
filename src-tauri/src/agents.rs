@@ -26,7 +26,7 @@ use uuid::Uuid;
 use crate::conversations::{begin_turn, save_assistant_turn};
 use crate::projects::git_diff_for_agent;
 use crate::queue::{claim_agent_run, finish_agent_run, review_snapshot_for_item, AgentRunContext};
-use crate::security::contains_high_confidence_secret;
+use crate::security::{contains_high_confidence_secret, value_touches_sensitive_path};
 use crate::state::AppState;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -324,6 +324,33 @@ async fn request_permission(
     let title = json_string(fields.get("title")).unwrap_or_else(|| "Provider requested an action".into());
     let tool_name = json_string(fields.get("name"));
     let kind_is_write = requires_write(&raw_kind);
+    if value_touches_sensitive_path(fields) {
+        emit(
+            app,
+            AgentEvent {
+                run_id: run_id.into(),
+                item_id: item_id.into(),
+                kind: "tool".into(),
+                text: Some("Blocked by Relay: this action targets a hidden or secret file such as .env or .git".into()),
+                tool_name,
+                tool_call_id: Some(request.tool_call.tool_call_id.to_string()),
+                state: Some("blocked".into()),
+                request_id: None,
+                options: None,
+                tool_kind: Some(raw_kind),
+                title: Some(title),
+                raw_input: None,
+                requires_write: Some(kind_is_write),
+            },
+        );
+        let response = match request.options.iter().find(|option| option_is_reject_once(&option.kind)) {
+            Some(option) => RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
+                SelectedPermissionOutcome::new(option.option_id.to_string()),
+            )),
+            None => RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled),
+        };
+        return respond_permission_if_active(run_id, responder, response).await;
+    }
     if read_only && kind_is_write {
         blocked_write.store(true, Ordering::Relaxed);
         emit(

@@ -1043,7 +1043,8 @@ function App() {
       setQueue((items) => items.map((item) => (item.id === updated.id ? updated : item)));
       setApprovalItem(null);
       if (approved && approvalPurpose === "figcraft") {
-        setNotice("Design task approved for FigCraft. You can run a FigCraft tool here or start the agent from the queue.");
+        setNotice("Design task approved. Connecting to FigCraft…");
+        void runDesignTask(updated);
       } else {
         setNotice(approved ? "Task approved. Starting the agent…" : "Agent run declined.");
         if (approved) await startAgentRun(updated);
@@ -1275,6 +1276,15 @@ function App() {
     setNotice("Connection status refreshed.");
   };
 
+  const signInProvider = async (providerId: ProviderId) => {
+    try {
+      await invoke("start_provider_login", { provider: providerId });
+      setNotice("Finish signing in in the new window, then press refresh.");
+    } catch (value) {
+      reportError(value);
+    }
+  };
+
   const selectFigcraftExecutable = async () => {
     try {
       const path = await openDialog({
@@ -1378,6 +1388,36 @@ function App() {
     }
   };
 
+  // One-click path: connect to FigCraft and read its tools without opening Settings.
+  // Roots are still required; when they are missing the user is sent to Settings once.
+  const connectFigcraftForDesign = async (): Promise<FigCraftMcpTool[] | null> => {
+    if (!activeProject) return null;
+    try {
+      setBusy(true);
+      setError(null);
+      const result = await invoke<IntegrationStatus>("connect_figcraft", {
+        projectId: activeProject.id,
+        executablePath: figcraftExecutable.trim() || undefined,
+      });
+      setFigcraft(result);
+      if (!result.connected) {
+        setFigcraftTools(null);
+        setError(result.message ?? "The FigCraft MCP handshake did not complete.");
+        setSettingsOpen(true);
+        return null;
+      }
+      const list = await invoke<FigCraftToolsResponse>("list_figcraft_mcp_tools", { projectId: activeProject.id });
+      setFigcraftTools(list);
+      return list.tools;
+    } catch (value) {
+      reportError(value);
+      setSettingsOpen(true);
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const runDesignTask = async (item: QueueItem) => {
     if (!activeProject || item.projectId !== activeProject.id || item.kind !== "design") {
       setError("Choose a design task from the active project.");
@@ -1387,21 +1427,20 @@ function App() {
       setError("Approve this design task before sending it to FigCraft.");
       return;
     }
+    let availableTools = figcraftTools?.tools ?? [];
     if (!figcraft?.connected) {
-      setError("Connect FigCraft in Settings before running a design task.");
-      setSettingsOpen(true);
-      return;
+      const connectedTools = await connectFigcraftForDesign();
+      if (!connectedTools) return;
+      availableTools = connectedTools;
     }
-    const tool = chooseDesignTool(figcraftTools?.tools ?? []);
+    const tool = chooseDesignTool(availableTools);
     if (!tool) {
-      setError("Relay could not identify one supported design action. Choose a tool in Settings → Advanced MCP tools.");
-      setSettingsOpen(true);
+      setError("FigCraft is connected, but Relay cannot turn this request into a FigCraft action by itself yet. The coding agent needs direct access to FigCraft for that (planned follow-up). You can still run a tool manually in Settings → Advanced MCP tools.");
       return;
     }
     const argumentsObject = buildDesignToolArguments(tool, item.prompt, activeProject);
     if (!argumentsObject) {
       setError("This FigCraft action needs arguments Relay cannot infer safely. Review the schema in Settings → Advanced MCP tools.");
-      setSettingsOpen(true);
       return;
     }
     const result = await runFigcraftTool(item.id, tool.name, argumentsObject);
@@ -1678,6 +1717,7 @@ function App() {
               onSelectProvider={setProvider}
               figcraft={figcraft}
               onRefresh={refreshConnections}
+              onSignIn={signInProvider}
             />
           )}
         </aside>
@@ -1776,6 +1816,7 @@ function App() {
             onResumeDesignQueue={toggleQueuePause}
             onCreateHandoff={createDesignHandoff}
             onOpenSettings={() => setSettingsOpen(true)}
+            onConnectFigcraft={() => void connectFigcraftForDesign()}
           />
         ) : (
           <div className={"workbench " + (workspace === "chat" ? "chat-only" : workspace === "ide" ? "ide-only" : "hybrid-layout")}>
@@ -2664,12 +2705,14 @@ function AgentsPanel({
   onSelectProvider,
   figcraft,
   onRefresh,
+  onSignIn,
 }: {
   providers: ProviderStatus[];
   activeProvider: ProviderId;
   onSelectProvider: (provider: ProviderId) => void;
   figcraft: IntegrationStatus | null;
   onRefresh: () => void;
+  onSignIn: (provider: ProviderId) => void;
 }) {
   return (
     <div className="activity-panel">
@@ -2678,15 +2721,31 @@ function AgentsPanel({
         {(["codex", "claude", "cursor"] as ProviderId[]).map((id) => {
           const status = providers.find((item) => item.id === id);
           return (
-            <button
+            <div
+              role="button"
+              tabIndex={0}
               className={activeProvider === id ? "provider-card selected" : "provider-card"}
               key={id}
               onClick={() => onSelectProvider(id)}
+              onKeyDown={(event) => {
+                if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
+                  event.preventDefault();
+                  onSelectProvider(id);
+                }
+              }}
             >
               <ProviderMark provider={id} />
-              <span><strong>{providerLabels[id]}</strong><small>{status?.installed ? status.authentication ?? "Authentication unknown" : status?.installHint ?? "Not detected"}</small></span>
-              <span className={isProviderAuthenticated(status) ? "tiny-state ready" : "tiny-state"}>{providerState(status)}</span>
-            </button>
+              <span><strong>{providerLabels[id]}</strong><small>{status?.installed ? (isProviderAuthenticated(status) ? "Signed in" : status.authentication?.startsWith("Not signed in") ? "Not signed in" : "Sign-in not checked") : "Not detected"}</small></span>
+              {status?.installed && !isProviderAuthenticated(status) ? (
+                <button
+                  className="tiny-state action"
+                  onClick={(event) => { event.stopPropagation(); onSignIn(id); }}
+                  title="Open the provider's own sign-in window"
+                >SIGN IN</button>
+              ) : (
+                <span className={isProviderAuthenticated(status) ? "tiny-state ready" : "tiny-state"}>{providerState(status)}</span>
+              )}
+            </div>
           );
         })}
       </div>
@@ -2862,6 +2921,7 @@ function ChatWorkspace({
   onRetryDesignTask,
   onResumeDesignQueue,
   onOpenSettings,
+  onConnectFigcraft,
 }: {
   project: Project;
   provider: ProviderId;
@@ -2894,6 +2954,7 @@ function ChatWorkspace({
   onRetryDesignTask?: (item: QueueItem) => void;
   onResumeDesignQueue?: () => void;
   onOpenSettings?: () => void;
+  onConnectFigcraft?: () => void;
 }) {
   const threadRef = useRef<HTMLDivElement | null>(null);
   const [conversationMessages, setConversationMessages] = useState<ConversationMessage[]>([]);
@@ -3038,8 +3099,9 @@ function ChatWorkspace({
         {designMode && !figcraftConnected && (
           <div className="design-figcraft-callout">
             <KeyRound size={14} />
-            <span>Connect FigCraft and set this project's access roots before running a design task.</span>
-            <button className="secondary-button" onClick={onOpenSettings}>Open Settings</button>
+            <span>FigCraft not connected</span>
+            <button className="secondary-button" onClick={onConnectFigcraft} disabled={busy}>Connect FigCraft</button>
+            <button className="secondary-button" onClick={onOpenSettings}>Settings</button>
           </div>
         )}
         {!runSession && (
@@ -3048,8 +3110,8 @@ function ChatWorkspace({
             <div>
               <strong>{designMode ? "Start with the outcome" : "Workspace ready"}</strong>
               <p>{designMode
-                ? "Tell the agent who uses this screen, what they need to do, and any visual references. You can turn a response into a FigCraft task after reviewing it."
-                : "Ask and Plan are read-only. Send a prompt now for a streamed response, or stack it with other work. Agent tasks wait for your approval."}</p>
+                ? "Describe the screen you want."
+                : "Ask or plan freely. Agent tasks need your approval."}</p>
             </div>
           </div>
         )}
@@ -3179,8 +3241,8 @@ function ChatWorkspace({
         <div className="composer-footnote">
           <LockKeyhole size={12} />
           {isProviderAuthenticated(providers.find((item) => item.id === provider))
-            ? "Provider is authenticated locally. Prompt and project context are sent when you send now or start a queued task."
-            : "Provider status: " + providerStateLabel(providers.find((item) => item.id === provider)) + ". Queued prompts are saved on this device."}
+            ? "Sent to your provider only when you run."
+            : "Provider: " + providerStateLabel(providers.find((item) => item.id === provider)) + ". Prompts stay on this device."}
         </div>
       </div>
     </section>
@@ -3258,7 +3320,7 @@ function AgentEventCard({
           <pre className="permission-input">{formatJson(event.rawInput)}</pre>
         )}
         {restricted ? (
-          <div className="permission-blocked-note">This is a read-only task. Relay rejects ACP permission requests for changes or commands in Ask and Plan mode.</div>
+          <div className="permission-blocked-note">Read-only task: changes are blocked.</div>
         ) : (
           <div className="permission-options">
             {resolved ? (
@@ -3495,8 +3557,7 @@ function QueuePanel({
         ) : (
           <div className="queue-empty">
             <div className="queue-empty-icon"><RelayIcon name="queue" size={20} /></div>
-            <strong>Your queue is clear</strong>
-            <p>Stack implementation prompts and add code, UI, or security reviews after them.</p>
+            <strong>Queue is empty</strong>
           </div>
         )}
       </div>
@@ -3521,7 +3582,7 @@ function QueuePanel({
       <div className="queue-footer">
         <div className="queue-footer-note">
           <RelayIcon name="approval" size={16} />
-          <span>One task at a time. Agent tasks need approval before the provider starts.</span>
+          <span>One task at a time. Agent tasks need approval.</span>
         </div>
         <button
           className="run-queue-button"
@@ -3532,7 +3593,6 @@ function QueuePanel({
           <RelayIcon name="run" size={16} />
           {footerLabel}
         </button>
-        <p>Ask, Plan, and review tasks run without write permissions. Tasks after this one wait.</p>
       </div>
     </aside>
   );
@@ -3572,6 +3632,7 @@ function DesignWorkspace({
   onResumeDesignQueue,
   onCreateHandoff,
   onOpenSettings,
+  onConnectFigcraft,
 }: {
   project: Project;
   figcraft: IntegrationStatus | null;
@@ -3606,6 +3667,7 @@ function DesignWorkspace({
   onResumeDesignQueue: () => void;
   onCreateHandoff: () => void;
   onOpenSettings: () => void;
+  onConnectFigcraft: () => void;
 }) {
   const [frameWidth, setFrameWidth] = useState<"desktop" | "tablet" | "mobile">("desktop");
   const designTasks = useMemo(
@@ -3625,13 +3687,13 @@ function DesignWorkspace({
         <div>
           <div className="eyebrow"><RelayIcon name="design" size={16} /> DESIGN MODE</div>
           <h1>Design with FigCraft</h1>
-          <p>Talk through the screen, review the brief, then approve a FigCraft action when it is ready.</p>
+          <p>Describe the screen, then approve to build it.</p>
         </div>
         <div className={figcraft?.connected ? "figcraft-state connected" : "figcraft-state"}>
           <span className="status-led" />
           <div>
             <strong>FigCraft · {figcraftState}</strong>
-            <small>{figcraft?.message ?? figcraft?.executableName ?? "Set up the local FigCraft connection in Settings."}</small>
+            <small>{figcraft?.message ?? figcraft?.executableName ?? "Not set up yet."}</small>
           </div>
           <button className="secondary-button" onClick={onOpenSettings}><Settings2 size={12} /> Settings</button>
         </div>
@@ -3657,13 +3719,13 @@ function DesignWorkspace({
               <div className={"design-empty-frame " + frameWidth}>
                 <div className="design-empty-mark"><RelayIcon name="design" size={22} /></div>
                 <h2>{figcraftToolResult && !resultBelongsToProject ? "Open a design task to see its preview" : "Your design will appear here"}</h2>
-                <p>Describe the screen in chat. After you approve a design task, Relay can send it to a supported FigCraft action and show the returned preview here.</p>
+                <p>Describe the screen in chat.</p>
                 <button className="secondary-button" onClick={onOpenSettings}><Settings2 size={13} /> FigCraft settings</button>
               </div>
             )}
           </div>
           <div className="design-canvas-footer">
-            <span><LockKeyhole size={12} /> {resultTask ? "Result from " + resultTask.title : "Local FigCraft MCP · approval required"}</span>
+            <span><LockKeyhole size={12} /> {resultTask ? "Result from " + resultTask.title : "Approval required"}</span>
             {handoffAvailable && (
               <button className="secondary-button" onClick={onCreateHandoff} disabled={busy}>
                 <RelayIcon name="ide" size={16} /> Send design to implementation
@@ -3671,7 +3733,7 @@ function DesignWorkspace({
             )}
           </div>
           {visibleResult?.isError && (
-            <div className="design-result-note"><CircleAlert size={12} /> FigCraft reported an error. Review Settings or retry the approved task.</div>
+            <div className="design-result-note"><CircleAlert size={12} /> FigCraft error. Retry or check Settings.</div>
           )}
         </section>
 
@@ -3708,6 +3770,7 @@ function DesignWorkspace({
             onRetryDesignTask={onRetryDesignTask}
             onResumeDesignQueue={onResumeDesignQueue}
             onOpenSettings={onOpenSettings}
+            onConnectFigcraft={onConnectFigcraft}
           />
         </div>
       </div>
@@ -3891,7 +3954,7 @@ function WelcomeScreen({ onOpenProject, busy }: { onOpenProject: () => void; bus
         <div className="welcome-mark">R</div>
         <div className="eyebrow"><Sparkles size={12} /> PERSONAL AGENT WORKSPACE</div>
         <h1>A calmer place to build with agents.</h1>
-        <p>Open a local project to combine a familiar IDE, a persistent prompt queue, Markdown memory, and design work with FigCraft.</p>
+        <p>Open a project to start.</p>
         <button className="primary-button welcome-button" onClick={onOpenProject} disabled={busy}>
           <FolderOpen size={15} />
           Open a project folder
@@ -4009,7 +4072,7 @@ function SettingsDialog({
                 <span className="status-led" /> {figcraft ? figcraftStatusLabel(figcraft) : "Unknown"}
               </span>
             </div>
-            <p>FigCraft runs locally. Relay only sends a design task after you approve it, and project access remains limited to these roots.</p>
+            <p>Runs locally. Only approved tasks are sent.</p>
             <label className="config-field">
               CLI executable
               <span className="config-path-input">
@@ -4051,7 +4114,7 @@ function SettingsDialog({
               <span><Code2 size={15} /><strong>Advanced MCP tools</strong></span>
               <small>{availableTools.length ? availableTools.length + " tools available" : "No connected tools"}</small>
             </summary>
-            <p>Use this fallback when Relay cannot safely choose a design action from a task. The approved task and Rust project-root checks still apply.</p>
+            <p>Pick a tool by hand if Relay can't choose one.</p>
             {availableTools.length ? (
               <div className="advanced-tool-form">
                 <label className="config-field">
@@ -4075,7 +4138,7 @@ function SettingsDialog({
                 <button className="secondary-button" onClick={runAdvancedTool} disabled={busy || !figcraft?.connected || !activeTask || !activeTool}>
                   <Play size={12} /> Run approved action
                 </button>
-                <small>Each call needs an approved design task. FigCraft can write only under this project's saved root.</small>
+                <small>Needs an approved task. Writes stay in the design folder.</small>
               </div>
             ) : (
               <div className="config-hint">Connect FigCraft to list its tools.</div>
@@ -4137,7 +4200,7 @@ function MemoryDialog({
         />
         <div className="memory-context-preview">
           <div><ShieldCheck size={13} /><strong>Context control</strong></div>
-          <p>This file can be included in prompts for the selected project. Review its contents before running an agent.</p>
+          <p>Included in prompts for this project.</p>
         </div>
         <footer className="dialog-footer">
           <button className="secondary-button" onClick={onClose}>Cancel</button>

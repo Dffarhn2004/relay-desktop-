@@ -51,6 +51,123 @@ fn find_executable(fixed_candidates: &[&str]) -> Option<PathBuf> {
     None
 }
 
+const AUTH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+#[cfg(windows)]
+fn hide_console(command: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+}
+
+#[cfg(not(windows))]
+fn hide_console(_command: &mut std::process::Command) {}
+
+/// Fixed, read-only sign-in status command for each provider's own CLI.
+/// Returns Some(true/false) when the CLI answered, None when it could not run.
+/// Relay never reads or stores the provider's credentials.
+fn probe_provider_login(provider: &str) -> Option<bool> {
+    let (candidates, arguments): (&[&str], &[&str]) = match provider {
+        "claude" => (&["claude"], &["auth", "status"]),
+        "codex" => (&["codex"], &["login", "status"]),
+        "cursor" => (&["cursor-agent", "agent"], &["status"]),
+        _ => return None,
+    };
+    let executable = find_executable(candidates)?;
+    let mut command = std::process::Command::new(executable);
+    command
+        .args(arguments)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    hide_console(&mut command);
+    let mut child = command.spawn().ok()?;
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < AUTH_PROBE_TIMEOUT => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    };
+    let mut output = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = std::io::Read::read_to_string(&mut stdout, &mut output);
+    }
+    if let Some(mut stderr) = child.stderr.take() {
+        let mut errors = String::new();
+        let _ = std::io::Read::read_to_string(&mut stderr, &mut errors);
+        output.push('\n');
+        output.push_str(&errors);
+    }
+    interpret_login_probe(provider, status.success(), &output)
+}
+
+fn interpret_login_probe(provider: &str, exit_ok: bool, output: &str) -> Option<bool> {
+    let lower = output.to_lowercase();
+    // A broken CLI shim (for example a missing Node module) says nothing about
+    // whether the user is signed in.
+    if lower.contains("cannot find module") || lower.contains("module_not_found") {
+        return None;
+    }
+    match provider {
+        "claude" => serde_json::from_str::<serde_json::Value>(output)
+            .ok()
+            .and_then(|value| value.get("loggedIn").and_then(serde_json::Value::as_bool))
+            .or(Some(exit_ok && !lower.contains("not logged in"))),
+        _ => Some(exit_ok && !lower.contains("not logged in") && !lower.contains("not authenticated")),
+    }
+}
+
+/// Open the provider's own sign-in flow in a visible console window. The command
+/// is fixed by Relay; the window is the provider CLI, so credentials never pass
+/// through Relay.
+#[tauri::command]
+pub fn start_provider_login(provider: String) -> Result<(), String> {
+    let (executable, arguments): (PathBuf, Vec<&str>) = match provider.as_str() {
+        "claude" => (
+            find_executable(&["claude"]).ok_or("Claude CLI was not found on PATH")?,
+            vec!["auth", "login"],
+        ),
+        // Always use npx for Codex: a globally installed `codex` shim can be
+        // broken (missing Node module) and would fail before sign-in starts.
+        "codex" => (
+            find_executable(&["npx"]).ok_or("npx was not found on PATH. Install Node.js 22+.")?,
+            vec!["-y", "@openai/codex", "login"],
+        ),
+        "cursor" => (
+            find_executable(&["cursor-agent", "agent"]).ok_or("Cursor Agent CLI was not found on PATH")?,
+            vec!["login"],
+        ),
+        _ => return Err("Choose a supported provider".into()),
+    };
+    #[cfg(windows)]
+    {
+        let mut command = std::process::Command::new("cmd");
+        command
+            .arg("/C")
+            .arg("start")
+            .arg("Relay sign-in")
+            .arg("cmd")
+            .arg("/K")
+            .arg(&executable)
+            .args(&arguments);
+        command
+            .spawn()
+            .map_err(|error| format!("Could not open the sign-in window: {error}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (executable, arguments);
+        Err("Provider sign-in from Relay is currently supported on Windows only".into())
+    }
+}
+
 #[tauri::command]
 pub fn discover_providers() -> Vec<ProviderStatus> {
     let definitions: [(&str, &str, &[&str], &str); 3] = [
@@ -69,7 +186,7 @@ pub fn discover_providers() -> Vec<ProviderStatus> {
         (
             "cursor",
             "Cursor Agent ACP",
-            &["agent", "cursor-agent"],
+            &["cursor-agent", "agent"],
             "Install Cursor Agent CLI and sign in with your Cursor account. Relay connects through the documented `agent acp` or `cursor-agent acp` command.",
         ),
     ];
@@ -78,16 +195,52 @@ pub fn discover_providers() -> Vec<ProviderStatus> {
         .iter()
         .map(|(id, label, candidates, install_hint)| {
             let executable = find_executable(candidates);
+            (*id, *label, *install_hint, executable)
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|(id, label, install_hint, executable)| {
+            // Probe the three CLIs in parallel so a slow one does not stack up.
+            let installed = executable.is_some();
+            let probe = installed.then(|| std::thread::spawn(move || probe_provider_login(id)));
+            (id, label, install_hint, executable, probe)
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|(id, label, install_hint, executable, probe)| {
+            let login = probe.and_then(|handle| handle.join().ok()).flatten();
             ProviderStatus {
-                id: (*id).into(),
-                label: (*label).into(),
+                id: id.into(),
+                label: label.into(),
                 installed: executable.is_some(),
                 executable_name: Some(executable_label(executable.as_deref())),
-                install_hint: (*install_hint).into(),
-                authentication: "Not checked; Relay does not read or store provider credentials".into(),
+                install_hint: install_hint.into(),
+                authentication: match login {
+                    Some(true) => "Authenticated".into(),
+                    Some(false) => "Not signed in".into(),
+                    None => "Not checked; Relay does not read or store provider credentials".into(),
+                },
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod login_probe_tests {
+    use super::interpret_login_probe;
+
+    #[test]
+    fn login_status_output_is_interpreted() {
+        assert_eq!(interpret_login_probe("claude", true, "{\"loggedIn\": true}"), Some(true));
+        assert_eq!(interpret_login_probe("claude", true, "{\"loggedIn\": false}"), Some(false));
+        assert_eq!(interpret_login_probe("codex", true, "Logged in using ChatGPT"), Some(true));
+        assert_eq!(interpret_login_probe("codex", false, "Not logged in"), Some(false));
+        assert_eq!(interpret_login_probe("cursor", true, "Not authenticated"), Some(false));
+        assert_eq!(
+            interpret_login_probe("codex", false, "Error: Cannot find module 'codex'"),
+            None
+        );
+    }
 }
 
 /// Return the fixed executable and ACP arguments Relay supports for each
@@ -96,7 +249,7 @@ pub(crate) fn agent_launch_spec(provider: &str) -> Result<(PathBuf, Vec<OsString
     let (candidates, arguments): (&[&str], &[&str]) = match provider {
         "codex" => (&["npx"], &["-y", "@agentclientprotocol/codex-acp@2.16.1"]),
         "claude" => (&["npx"], &["-y", "@agentclientprotocol/claude-agent-acp@0.118.1"]),
-        "cursor" => (&["agent", "cursor-agent"], &["acp"]),
+        "cursor" => (&["cursor-agent", "agent"], &["acp"]),
         _ => return Err("Choose a supported ACP provider".into()),
     };
     let executable = find_executable(candidates)
@@ -166,7 +319,7 @@ fn resolve_figcraft_root(project_path: &str, relative: &str) -> Result<String, S
     let normalized = if relative.trim().is_empty() {
         return Err("A FigCraft project root is required".into());
     } else if relative.trim() == "." {
-        project_root.clone()
+        return Err("A FigCraft root cannot be the whole project (it would expose .env and .git). Use a folder such as design.".into());
     } else {
         if is_excluded_root(Path::new(relative)) {
             return Err("FigCraft roots cannot include secret or generated folders".into());
@@ -195,6 +348,54 @@ fn resolve_figcraft_root(project_path: &str, relative: &str) -> Result<String, S
             }
         })
         .map_err(|_| "FigCraft root is outside the active project".to_string())
+}
+
+pub const DEFAULT_FIGCRAFT_FOLDER: &str = "design";
+
+/// Make sure a project has safe FigCraft roots. A missing or legacy whole-project
+/// (".") root is replaced by a dedicated `design` folder inside the project,
+/// which is created when needed.
+pub fn ensure_default_figcraft_roots(state: &AppState, project_id: &str) -> Result<(), String> {
+    let project = project_for_memory(state, project_id)?;
+    let configured = {
+        let db = state.lock_db()?;
+        db.query_row(
+            "SELECT read_root, write_root FROM figcraft_roots WHERE project_id = ?1",
+            [project_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(|error| format!("Could not read FigCraft roots: {error}"))?
+    };
+    let needs_default = match &configured {
+        None => true,
+        Some((read, write)) => read.trim() == "." || write.trim() == ".",
+    };
+    if !needs_default {
+        return Ok(());
+    }
+    let root = verify_registered_root(Path::new(&project.path))?;
+    let folder = root.join(DEFAULT_FIGCRAFT_FOLDER);
+    match fs::symlink_metadata(&folder) {
+        Ok(_) => {
+            if is_link_or_reparse_point(&folder)? || !folder.is_dir() {
+                return Err("The project's design entry must be a regular folder".into());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&folder)
+                .map_err(|error| format!("Could not create the design folder: {error}"))?;
+        }
+        Err(error) => return Err(format!("Could not inspect the design folder: {error}")),
+    }
+    let safe = resolve_figcraft_root(&project.path, DEFAULT_FIGCRAFT_FOLDER)?;
+    let db = state.lock_db()?;
+    db.execute(
+        "INSERT INTO figcraft_roots(project_id, read_root, write_root, updated_at) VALUES (?1, ?2, ?2, ?3) ON CONFLICT(project_id) DO UPDATE SET read_root = excluded.read_root, write_root = excluded.write_root, updated_at = excluded.updated_at",
+        rusqlite::params![project_id, safe, Utc::now().to_rfc3339()],
+    )
+    .map_err(|error| format!("Could not save FigCraft roots: {error}"))?;
+    Ok(())
 }
 
 #[tauri::command]
