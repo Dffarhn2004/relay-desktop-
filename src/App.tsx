@@ -22,10 +22,7 @@ import {
   Image,
   Keyboard,
   KeyRound,
-  Layers3,
   LockKeyhole,
-  MessageSquare,
-  Pause,
   Palette,
   PanelLeftClose,
   PanelRightClose,
@@ -35,7 +32,6 @@ import {
   Search,
   Send,
   Settings2,
-  Shield,
   ShieldCheck,
   Sparkles,
   SquarePen,
@@ -3025,11 +3021,11 @@ function ChatWorkspace({
                     <RelayIcon name="design" size={16} /> Create in FigCraft
                   </button>
                 ) : item.status === "running" ? (
-                  <span className="design-task-ready"><CircleDot size={11} /> FigCraft running</span>
+                  <span className="design-task-ready"><RelayIcon name="running" size={16} /> FigCraft running</span>
                 ) : item.status === "paused" ? (
                   <button className="secondary-button" onClick={onResumeDesignQueue} disabled={busy}>Resume</button>
                 ) : item.status === "done" ? (
-                  <span className="design-task-ready"><Check size={11} /> Design ready</span>
+                  <span className="design-task-ready"><RelayIcon name="complete" size={16} /> Design ready</span>
                 ) : (
                   <button className="secondary-button" onClick={() => onRetryDesignTask?.(item)} disabled={busy || !!item.hasRetry}>
                     {item.hasRetry ? "Retry queued" : "Queue again"}
@@ -3398,7 +3394,7 @@ function QueuePanel({
             onClick={onTogglePause}
             disabled={queuePauseBusy}
           >
-            {queuePaused ? <Play size={12} /> : <Pause size={12} />}
+            <RelayIcon name={queuePaused ? "run" : "pause"} size={16} />
             {queuePauseBusy ? "Saving…" : queuePaused ? "Resume" : "Pause"}
           </button>
           <button className="icon-button subtle" aria-label="Close queue" onClick={onClose}>
@@ -3434,7 +3430,11 @@ function QueuePanel({
                 onClick={() => onSelect(item.id)}
               >
                 <div className={"queue-item-index " + item.kind}>
-                {item.status === "approved" || item.status === "ready" || item.status === "done" ? <Check size={13} /> : index + 1}
+                {item.status === "approved" || item.status === "ready"
+                  ? <RelayIcon name="approval" size={16} />
+                  : item.status === "done"
+                    ? <RelayIcon name="complete" size={16} />
+                    : index + 1}
                 </div>
                 <div className="queue-item-copy">
                   <strong>{item.title}</strong>
@@ -3452,7 +3452,7 @@ function QueuePanel({
                 <div className="queue-item-actions">
                   <button onClick={() => onMove(item, -1)} disabled={index === 0 || item.status !== "queued" || item.reviewBatchMember} title={item.reviewBatchMember ? "Generated review batch order is fixed" : "Move earlier"}><ArrowUp size={12} /></button>
                   <button onClick={() => onMove(item, 1)} disabled={index === items.length - 1 || item.status !== "queued" || item.reviewBatchMember} title={item.reviewBatchMember ? "Generated review batch order is fixed" : "Move later"}><ArrowDown size={12} /></button>
-                  <button onClick={() => onEdit(item)} disabled={item.status !== "queued"} title="Edit prompt"><SquarePen size={12} /></button>
+                  <button onClick={() => onEdit(item)} disabled={item.status !== "queued"} title="Edit prompt"><RelayIcon name="edit" size={16} /></button>
                   {item.mode === "agent" ? (
                     item.status === "queued" || item.status === "awaiting_approval" || item.status === "approved" || item.status === "ready" ? (
                       <button
@@ -3465,22 +3465,22 @@ function QueuePanel({
                         {item.status === "approved" || item.status === "ready" ? "Run approved" : "Review + run"}
                       </button>
                     ) : item.status === "running" ? (
-                      <button className="queue-run-action" disabled><Activity size={12} /> Running</button>
+                      <button className="queue-run-action" disabled><RelayIcon name="running" size={16} /> Running</button>
                     ) : item.status === "done" || item.status === "blocked" || item.status === "cancelled" ? (
-                      <button className="queue-run-action" onClick={() => onRetry(item)} disabled={item.hasRetry} title={item.hasRetry ? "A retry is already queued for this task" : "Create a fresh queued copy"}><RefreshCw size={12} /> {item.hasRetry ? "Retry queued" : "Queue again"}</button>
+                      <button className="queue-run-action" onClick={() => onRetry(item)} disabled={item.hasRetry} title={item.hasRetry ? "A retry is already queued for this task" : "Create a fresh queued copy"}><RelayIcon name="retry" size={16} /> {item.hasRetry ? "Retry queued" : "Queue again"}</button>
                     ) : (
-                      <button className="queue-run-action" disabled><LockKeyhole size={12} /> {statusLabels[item.status] ?? item.status}</button>
+                      <button className="queue-run-action" disabled><RelayIcon name="locked" size={16} /> {statusLabels[item.status] ?? item.status}</button>
                     )
                   ) : item.status === "queued" ? (
                     <button className="queue-run-action" onClick={() => onRun(item)} disabled={runInProgress || queuePaused}>
-                      <BookOpenText size={12} /> Run read-only
+                      <RelayIcon name={item.mode === "plan" ? "plan" : "ask"} size={16} /> Run read-only
                     </button>
                   ) : item.status === "running" ? (
-                    <button className="queue-run-action" disabled><Activity size={12} /> Running</button>
+                    <button className="queue-run-action" disabled><RelayIcon name="running" size={16} /> Running</button>
                   ) : item.status === "done" || item.status === "blocked" || item.status === "cancelled" ? (
-                    <button className="queue-run-action" onClick={() => onRetry(item)} disabled={item.hasRetry} title={item.hasRetry ? "A retry is already queued for this task" : "Create a fresh queued copy"}><RefreshCw size={12} /> {item.hasRetry ? "Retry queued" : "Queue again"}</button>
+                    <button className="queue-run-action" onClick={() => onRetry(item)} disabled={item.hasRetry} title={item.hasRetry ? "A retry is already queued for this task" : "Create a fresh queued copy"}><RelayIcon name="retry" size={16} /> {item.hasRetry ? "Retry queued" : "Queue again"}</button>
                   ) : (
-                    <button className="queue-run-action" disabled><LockKeyhole size={12} /> {statusLabels[item.status] ?? item.status}</button>
+                    <button className="queue-run-action" disabled><RelayIcon name="locked" size={16} /> {statusLabels[item.status] ?? item.status}</button>
                   )}
                   {(item.status === "queued" || item.status === "waiting") && (
                     <button className="queue-delete-action" onClick={() => onCancel(item)} title="Cancel queued prompt"><X size={12} /></button>
@@ -3529,7 +3529,7 @@ function QueuePanel({
           onClick={onRunNext}
           title="Start the next queued task in order. Agent tasks stop for your approval."
         >
-          <Play size={14} />
+          <RelayIcon name="run" size={16} />
           {footerLabel}
         </button>
         <p>Ask, Plan, and review tasks run without write permissions. Tasks after this one wait.</p>
