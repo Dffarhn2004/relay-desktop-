@@ -10,9 +10,9 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::util::MatchDispatch;
 use agent_client_protocol::v1::schema::{
-    InitializeRequest, PermissionOptionKind, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-    SessionNotification, SessionUpdate,
+    EnvVariable, InitializeRequest, McpServer, McpServerStdio, NewSessionRequest,
+    PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
 };
 use agent_client_protocol::{AcpAgent, Client};
 use agent_client_protocol::v1::SessionMessage;
@@ -24,9 +24,10 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 use crate::conversations::{begin_turn, save_assistant_turn};
+use crate::figcraft_mcp::{design_agent_figcraft, DesignAgentFigcraft};
 use crate::projects::git_diff_for_agent;
 use crate::queue::{claim_agent_run, finish_agent_run, review_snapshot_for_item, AgentRunContext};
-use crate::security::contains_high_confidence_secret;
+use crate::security::{contains_high_confidence_secret, read_stays_in_project, value_touches_sensitive_path};
 use crate::state::AppState;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -272,6 +273,39 @@ fn context_prompt(
     prompt
 }
 
+const FIGCRAFT_MCP_SERVER_NAME: &str = "figcraft";
+
+fn figcraft_mcp_server(figcraft: &DesignAgentFigcraft) -> McpServer {
+    McpServer::Stdio(
+        McpServerStdio::new(FIGCRAFT_MCP_SERVER_NAME, figcraft.executable.clone())
+            .args(figcraft.args.clone())
+            .env(
+                figcraft
+                    .env
+                    .iter()
+                    .map(|(key, value)| EnvVariable::new(key.clone(), value.clone()))
+                    .collect(),
+            ),
+    )
+}
+
+fn design_prompt(figcraft: &DesignAgentFigcraft) -> String {
+    format!(
+        "\n# FigCraft design session\n\
+Relay attached FigCraft's MCP server as `{server}` for this Design task. Build the requested interface with its tools \
+(for example create_node, set_properties, batch, list_commands and run_command, inspect_document, screenshot). \
+Do not edit project source files for this task.\n\
+FigCraft can only write inside `{write_root}`. When the design is finished:\n\
+1. Call save_file with path `{document}`.\n\
+2. Call export with format `png` and path `{preview}`.\n\
+Relay shows the saved document as the design preview.\n",
+        server = FIGCRAFT_MCP_SERVER_NAME,
+        write_root = figcraft.write_root.display(),
+        document = figcraft.document_path.display(),
+        preview = figcraft.preview_path.display(),
+    )
+}
+
 fn json_string(value: Option<&Value>) -> Option<String> {
     value.and_then(Value::as_str).map(str::to_string)
 }
@@ -305,6 +339,7 @@ async fn request_permission(
     run_id: &str,
     item_id: &str,
     read_only: bool,
+    project_root: &std::path::Path,
     blocked_write: &AtomicBool,
     request: RequestPermissionRequest,
     responder: agent_client_protocol::v1::Responder<RequestPermissionResponse>,
@@ -324,6 +359,33 @@ async fn request_permission(
     let title = json_string(fields.get("title")).unwrap_or_else(|| "Provider requested an action".into());
     let tool_name = json_string(fields.get("name"));
     let kind_is_write = requires_write(&raw_kind);
+    if value_touches_sensitive_path(fields) {
+        emit(
+            app,
+            AgentEvent {
+                run_id: run_id.into(),
+                item_id: item_id.into(),
+                kind: "tool".into(),
+                text: Some("Blocked by Relay: this action targets a hidden or secret file such as .env or .git".into()),
+                tool_name,
+                tool_call_id: Some(request.tool_call.tool_call_id.to_string()),
+                state: Some("blocked".into()),
+                request_id: None,
+                options: None,
+                tool_kind: Some(raw_kind),
+                title: Some(title),
+                raw_input: None,
+                requires_write: Some(kind_is_write),
+            },
+        );
+        let response = match request.options.iter().find(|option| option_is_reject_once(&option.kind)) {
+            Some(option) => RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
+                SelectedPermissionOutcome::new(option.option_id.to_string()),
+            )),
+            None => RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled),
+        };
+        return respond_permission_if_active(run_id, responder, response).await;
+    }
     if read_only && kind_is_write {
         blocked_write.store(true, Ordering::Relaxed);
         emit(
@@ -359,7 +421,11 @@ async fn request_permission(
         .await;
     }
 
-    let auto_allow = is_safe_read(&raw_kind)
+    let auto_allow = match normalize_tool_kind(&raw_kind).as_str() {
+        "think" => true,
+        kind @ ("read" | "search") => read_stays_in_project(fields, project_root, kind == "search"),
+        _ => false,
+    }
         .then(|| request.options.iter().find(|option| option_is_allow_once(&option.kind)))
         .flatten();
     if let Some(option) = auto_allow {
@@ -602,12 +668,25 @@ async fn execute_provider_run(
     } else {
         None
     };
+    let design_figcraft = if context.item.kind == "design" {
+        Some(design_agent_figcraft(&state, &context.item.project_id, &item_id)?)
+    } else {
+        None
+    };
     let history = begin_turn(&state, &context.item)?;
-    let prompt = context_prompt(&context, diff.as_deref(), &history);
+    let mut prompt = context_prompt(&context, diff.as_deref(), &history);
+    let mcp_servers = match &design_figcraft {
+        Some(figcraft) => {
+            prompt.push_str(&design_prompt(figcraft));
+            vec![figcraft_mcp_server(figcraft)]
+        }
+        None => Vec::new(),
+    };
     let app_for_connection = app.clone();
     let callback_run_id = run_id.clone();
     let callback_item_id = item_id.clone();
     let read_only = context.read_only;
+    let project_root = std::path::PathBuf::from(&context.project_path);
     let blocked = blocked_write.clone();
     let output_bytes = Arc::new(AsyncMutex::new(0usize));
     let response_text = Arc::new(AsyncMutex::new(String::new()));
@@ -640,6 +719,7 @@ async fn execute_provider_run(
                 let run_id = callback_run_id.clone();
                 let item_id = callback_item_id.clone();
                 let blocked = blocked.clone();
+                let project_root = project_root.clone();
                 let permission_count_guard = PermissionTaskCountGuard(permission_count);
                 _connection.spawn(async move {
                     let _permission_count_guard = permission_count_guard;
@@ -648,6 +728,7 @@ async fn execute_provider_run(
                         &run_id,
                         &item_id,
                         read_only,
+                        &project_root,
                         &blocked,
                         request,
                         responder,
@@ -665,7 +746,7 @@ async fn execute_provider_run(
                     .block_task()
                     .await?;
                 connection
-                    .build_session(&cwd)
+                    .build_session_from(NewSessionRequest::new(cwd.clone()).mcp_servers(mcp_servers))
                     .block_task()
                     .start_session()
                     .await
@@ -902,3 +983,28 @@ pub async fn cancel_agent_run(run_id: String) -> Result<(), String> {
     Ok(())
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn design_runs_attach_scoped_figcraft_server() {
+        let figcraft = DesignAgentFigcraft {
+            executable: PathBuf::from("C:/FigCraft/figcraft-cli.exe"),
+            args: vec!["mcp".into(), "--headless".into()],
+            env: vec![("PATH".into(), "C:/Windows".into())],
+            write_root: PathBuf::from("C:/proj/design"),
+            document_path: PathBuf::from("C:/proj/design/relay-design-1.figcraft"),
+            preview_path: PathBuf::from("C:/proj/design/relay-design-1.png"),
+        };
+        let server = serde_json::to_value(figcraft_mcp_server(&figcraft)).expect("serialize server");
+        assert_eq!(server["name"], "figcraft");
+        assert_eq!(server["args"][1], "--headless");
+        assert_eq!(server["env"][0]["name"], "PATH");
+        let prompt = design_prompt(&figcraft);
+        assert!(prompt.contains("relay-design-1.figcraft"));
+        assert!(prompt.contains("relay-design-1.png"));
+    }
+}

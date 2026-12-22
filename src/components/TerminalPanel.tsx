@@ -19,11 +19,15 @@ interface TerminalExit {
 export default function TerminalPanel({
   projectId,
   projectName,
+  fontSize = 13,
 }: {
   projectId: string;
   projectName: string;
+  fontSize?: number;
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const fontSizeRef = useRef(fontSize);
+  const activeTerminalRef = useRef<{ terminal: Terminal; refit: () => void } | null>(null);
   const [message, setMessage] = useState("Starting a terminal in this project…");
   const [error, setError] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -42,7 +46,7 @@ export default function TerminalPanel({
       cursorBlink: true,
       convertEol: true,
       scrollback: 4000,
-      fontSize: 11,
+      fontSize: fontSizeRef.current,
       fontFamily: '"DM Mono", "Cascadia Code", Consolas, monospace',
       theme: {
         background: "#181818",
@@ -84,6 +88,7 @@ export default function TerminalPanel({
         });
       }
     };
+    activeTerminalRef.current = { terminal, refit: onResize };
 
     const start = async () => {
       try {
@@ -124,9 +129,17 @@ export default function TerminalPanel({
         terminal.focus();
         terminal.onData((data) => {
           if (!activeSessionId) return;
-          void invoke("write_terminal", { sessionId: activeSessionId, data }).catch((value) => {
-            if (!disposed) setError(friendlyError(value));
-          });
+          // The backend accepts at most 8 KB per write, so split large pastes.
+          const chunks = data.match(/[\s\S]{1,2000}/gu) ?? [];
+          void (async () => {
+            try {
+              for (const chunk of chunks) {
+                await invoke("write_terminal", { sessionId: activeSessionId, data: chunk });
+              }
+            } catch (value) {
+              if (!disposed) setError(friendlyError(value));
+            }
+          })();
         });
         window.addEventListener("resize", onResize);
       } catch (value) {
@@ -142,6 +155,7 @@ export default function TerminalPanel({
 
     return () => {
       disposed = true;
+      activeTerminalRef.current = null;
       window.removeEventListener("resize", onResize);
       unlistenOutput?.();
       unlistenExit?.();
@@ -151,6 +165,14 @@ export default function TerminalPanel({
       terminal.dispose();
     };
   }, [projectId, projectName, requested]);
+
+  useEffect(() => {
+    fontSizeRef.current = fontSize;
+    const active = activeTerminalRef.current;
+    if (!active || active.terminal.options.fontSize === fontSize) return;
+    active.terminal.options.fontSize = fontSize;
+    active.refit();
+  }, [fontSize]);
 
   return (
     <div className="terminal-panel">

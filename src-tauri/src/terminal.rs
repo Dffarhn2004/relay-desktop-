@@ -82,6 +82,55 @@ fn session_map(
         .map_err(|_| "Terminal session manager is unavailable".to_string())
 }
 
+const MAX_TERMINAL_SESSIONS: usize = 8;
+
+/// Split off the longest valid UTF-8 prefix of `pending` and return it as text.
+/// An incomplete trailing character stays in `pending`; genuinely invalid bytes
+/// become replacement characters.
+fn take_complete_utf8(pending: &mut Vec<u8>) -> String {
+    let mut output = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(text) => {
+                output.push_str(text);
+                pending.clear();
+                return output;
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                output.push_str(std::str::from_utf8(&pending[..valid]).unwrap_or_default());
+                match error.error_len() {
+                    Some(bad) => {
+                        output.push('\u{FFFD}');
+                        pending.drain(..valid + bad);
+                    }
+                    None => {
+                        pending.drain(..valid);
+                        return output;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::take_complete_utf8;
+
+    #[test]
+    fn split_multibyte_characters_are_not_corrupted() {
+        let bytes = "aé😀".as_bytes().to_vec();
+        let mut pending = bytes[..2].to_vec(); // 'a' + first byte of 'é'
+        assert_eq!(take_complete_utf8(&mut pending), "a");
+        pending.extend_from_slice(&bytes[2..]);
+        assert_eq!(take_complete_utf8(&mut pending), "é😀");
+        assert!(pending.is_empty());
+        let mut bad = vec![0xFF, b'x'];
+        assert_eq!(take_complete_utf8(&mut bad), "\u{FFFD}x");
+    }
+}
+
 #[tauri::command]
 pub fn start_terminal(
     project_id: String,
@@ -92,6 +141,9 @@ pub fn start_terminal(
 ) -> Result<String, String> {
     let project = project_for_memory(&state, &project_id)?;
     let root = verify_registered_root(Path::new(&project.path))?;
+    if session_map(&state.terminals)?.len() >= MAX_TERMINAL_SESSIONS {
+        return Err("Too many terminals are open. Close one before starting another.".into());
+    }
     let system = native_pty_system();
     let size = PtySize {
         rows: rows.unwrap_or(24).clamp(5, 200),
@@ -139,13 +191,21 @@ pub fn start_terminal(
     thread::spawn(move || {
         let mut reader = reader;
         let mut buffer = [0u8; 8 * 1024];
+        // Bytes of a multi-byte character cut off at the end of a read are kept
+        // for the next read instead of being turned into replacement characters.
+        let mut pending: Vec<u8> = Vec::new();
         loop {
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(count) => {
+                    pending.extend_from_slice(&buffer[..count]);
+                    let data = take_complete_utf8(&mut pending);
+                    if data.is_empty() {
+                        continue;
+                    }
                     let event = TerminalOutput {
                         session_id: event_session_id.clone(),
-                        data: String::from_utf8_lossy(&buffer[..count]).into_owned(),
+                        data,
                     };
                     let _ = event_app.emit_to("main", "terminal://output", event);
                 }

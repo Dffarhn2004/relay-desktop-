@@ -145,7 +145,7 @@ fn safe_relative_root(project_root: &Path, relative: &str) -> Result<PathBuf, St
         return Err("The saved FigCraft root is too long".into());
     }
     let root = if relative.trim() == "." {
-        project_root.to_path_buf()
+        return Err("FigCraft roots cannot be the whole project. Reconnect to use the design folder.".into());
     } else {
         if is_excluded_root(Path::new(relative)) {
             return Err("FigCraft roots cannot include secret or generated folders".into());
@@ -191,15 +191,21 @@ fn scoped_roots(state: &AppState, project_id: &str) -> Result<ScopedRoots, Strin
     })
 }
 
+fn figcraft_mcp_args(roots: &ScopedRoots) -> Vec<std::ffi::OsString> {
+    vec![
+        "mcp".into(),
+        "--headless".into(),
+        "--automation-read-root".into(),
+        roots.read_root.clone().into_os_string(),
+        "--automation-write-root".into(),
+        roots.write_root.clone().into_os_string(),
+    ]
+}
+
 fn command_for_figcraft(executable: &Path, roots: &ScopedRoots) -> Command {
     let mut command = Command::new(executable);
     command
-        .arg("mcp")
-        .arg("--headless")
-        .arg("--automation-read-root")
-        .arg(&roots.read_root)
-        .arg("--automation-write-root")
-        .arg(&roots.write_root)
+        .args(figcraft_mcp_args(roots))
         .current_dir(&roots.project_root)
         .kill_on_drop(true);
 
@@ -207,7 +213,14 @@ fn command_for_figcraft(executable: &Path, roots: &ScopedRoots) -> Command {
     // clean environment so model/API credentials and arbitrary shell settings
     // do not flow into it. Keep only OS, runtime, and GUI-routing basics.
     command.env_clear();
-    for key in [
+    for (key, value) in figcraft_env() {
+        command.env(key, value);
+    }
+    command
+}
+
+fn figcraft_env() -> Vec<(&'static str, std::ffi::OsString)> {
+    [
         "PATH",
         "HOME",
         "USERPROFILE",
@@ -234,12 +247,63 @@ fn command_for_figcraft(executable: &Path, roots: &ScopedRoots) -> Command {
         "LC_MESSAGES",
         "USER",
         "USERNAME",
-    ] {
-        if let Some(value) = env::var_os(key) {
-            command.env(key, value);
-        }
+    ]
+    .into_iter()
+    .filter_map(|key| env::var_os(key).map(|value| (key, value)))
+    .collect()
+}
+
+/// FigCraft MCP launch details handed to a provider for an approved Design
+/// task, so the agent drives FigCraft's tools itself. FigCraft enforces the
+/// same project-scoped read and write roots as Relay's own session.
+pub(crate) struct DesignAgentFigcraft {
+    pub executable: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub write_root: PathBuf,
+    pub document_path: PathBuf,
+    pub preview_path: PathBuf,
+}
+
+fn design_artifact_stem(item_id: &str) -> Result<String, String> {
+    if item_id.is_empty()
+        || item_id.len() > 64
+        || !item_id.chars().all(|character| character.is_ascii_alphanumeric() || character == '-')
+    {
+        return Err("This design task has an invalid identifier".into());
     }
-    command
+    Ok(format!("relay-design-{item_id}"))
+}
+
+fn design_document_path(roots: &ScopedRoots, item_id: &str) -> Result<PathBuf, String> {
+    Ok(roots.write_root.join(format!("{}.figcraft", design_artifact_stem(item_id)?)))
+}
+
+pub(crate) fn design_agent_figcraft(
+    state: &AppState,
+    project_id: &str,
+    item_id: &str,
+) -> Result<DesignAgentFigcraft, String> {
+    let executable = resolve_cli_for_state(state, None)?;
+    crate::providers::ensure_default_figcraft_roots(state, project_id)?;
+    let roots = scoped_roots(state, project_id)?;
+    verify_registered_root(&roots.project_root)?;
+    let document_path = design_document_path(&roots, item_id)?;
+    let preview_path = document_path.with_extension("png");
+    Ok(DesignAgentFigcraft {
+        executable,
+        args: figcraft_mcp_args(&roots)
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect(),
+        env: figcraft_env()
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string_lossy().into_owned()))
+            .collect(),
+        write_root: roots.write_root,
+        document_path,
+        preview_path,
+    })
 }
 
 async fn start_session(
@@ -358,9 +422,19 @@ fn bounded_tools(tools: Vec<rmcp::model::Tool>) -> Result<(Vec<FigCraftMcpTool>,
 }
 
 async fn fetch_tools(client: &RunningService<RoleClient, ()>) -> Result<Vec<rmcp::model::Tool>, String> {
+    fetch_tools_from_peer(client.peer()).await
+}
+
+async fn sessions_lock_remove(project_id: &str) -> Option<ConnectedSession> {
+    sessions().lock().await.remove(project_id)
+}
+
+async fn fetch_tools_from_peer(
+    peer: &rmcp::service::Peer<RoleClient>,
+) -> Result<Vec<rmcp::model::Tool>, String> {
     let merged = timeout(
         REQUEST_TIMEOUT,
-        client.peer().list_all_tools_with_max_pages(MAX_TOOL_PAGES),
+        peer.list_all_tools_with_max_pages(MAX_TOOL_PAGES),
     )
     .await
     .map_err(|_| "FigCraft MCP tool discovery timed out".to_string())?
@@ -399,6 +473,7 @@ pub async fn connect_figcraft(
     state: State<'_, AppState>,
 ) -> Result<FigCraftMcpStatus, String> {
     let executable = resolve_cli_for_state(&state, executable_path.as_deref())?;
+    crate::providers::ensure_default_figcraft_roots(&state, &project_id)?;
     let roots = scoped_roots(&state, &project_id)?;
     // Recheck the project folder immediately before passing its roots to the
     // child process. The path is still subject to normal filesystem TOCTOU.
@@ -579,65 +654,203 @@ pub async fn list_figcraft_mcp_tools(
     })
 }
 
-fn require_approved_queue_item(
+/// A FigCraft tool call needs a design task from the same project. The call
+/// itself is authorized separately by a single-use `ToolCallGrant`.
+fn require_design_queue_item(
     state: &AppState,
     project_id: &str,
     item_id: &str,
 ) -> Result<(), String> {
     let db = state.lock_db()?;
-    let result: Option<(String, String, String, Option<String>)> = db
+    let result: Option<(String, String, String)> = db
         .query_row(
-            "SELECT project_id, kind, status, approved_at FROM queue_items WHERE id = ?1",
+            "SELECT project_id, kind, status FROM queue_items WHERE id = ?1",
             [item_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()
-        .map_err(|error| format!("Could not validate queue approval: {error}"))?;
-    let Some((queued_project_id, kind, status, approved_at)) = result else {
-        return Err("Approve a queue item before calling a FigCraft tool".into());
+        .map_err(|error| format!("Could not validate the design task: {error}"))?;
+    let Some((queued_project_id, kind, status)) = result else {
+        return Err("Choose a design task before calling a FigCraft tool".into());
     };
-    if queued_project_id != project_id
-        || kind != "design"
-        || !matches!(status.as_str(), "approved" | "running")
-        || approved_at.is_none()
-    {
-        return Err("FigCraft tool calls require an approved Design task for this project".into());
+    if queued_project_id != project_id || kind != "design" {
+        return Err("FigCraft tool calls require a Design task for this project".into());
+    }
+    if matches!(status.as_str(), "cancelled" | "paused") {
+        return Err("This design task is cancelled or paused".into());
     }
     Ok(())
 }
 
-/// Invoke one advertised FigCraft MCP tool. Every tool call requires an
-/// explicitly approved queue item; MCP read-only annotations are not trusted
-/// as an authorization boundary.
+const APPROVAL_MAX_AGE_MINUTES: i64 = 15;
+
+/// One approved FigCraft call: this tool, with exactly these arguments, for
+/// this project, within 15 minutes. Consumed by the first call attempt.
+#[derive(Debug, Clone)]
+struct ToolCallGrant {
+    project_id: String,
+    tool_name: String,
+    arguments: Value,
+    approved_at: chrono::DateTime<chrono::Utc>,
+}
+
+static TOOL_CALL_GRANTS: OnceLock<std::sync::Mutex<HashMap<String, ToolCallGrant>>> = OnceLock::new();
+
+fn tool_call_grants() -> &'static std::sync::Mutex<HashMap<String, ToolCallGrant>> {
+    TOOL_CALL_GRANTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn approval_is_fresh(
+    approved_at: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let age = now.signed_duration_since(approved_at);
+    age >= chrono::Duration::zero() - chrono::Duration::minutes(1)
+        && age <= chrono::Duration::minutes(APPROVAL_MAX_AGE_MINUTES)
+}
+
+fn grant_permits(
+    grant: &ToolCallGrant,
+    project_id: &str,
+    tool_name: &str,
+    arguments: &Value,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), String> {
+    if !approval_is_fresh(grant.approved_at, now) {
+        return Err("This FigCraft approval expired. Approve the action again.".into());
+    }
+    if grant.project_id != project_id || grant.tool_name != tool_name || &grant.arguments != arguments {
+        return Err("This FigCraft call does not match the approved tool and arguments. Approve it again.".into());
+    }
+    Ok(())
+}
+
+fn consume_tool_call_grant(
+    item_id: &str,
+    project_id: &str,
+    tool_name: &str,
+    arguments: &Value,
+) -> Result<(), String> {
+    let grant = tool_call_grants()
+        .lock()
+        .map_err(|_| "FigCraft approvals are unavailable".to_string())?
+        .remove(item_id)
+        .ok_or_else(|| "Approve this FigCraft action before running it".to_string())?;
+    grant_permits(&grant, project_id, tool_name, arguments, chrono::Utc::now())
+}
+
+fn validate_tool_request(tool_name: &str, arguments: &Value) -> Result<Map<String, Value>, String> {
+    if tool_name.is_empty() || tool_name.len() > 256 || tool_name.contains('\0') {
+        return Err("Choose a valid FigCraft tool name".into());
+    }
+    let argument_bytes = serde_json::to_vec(arguments)
+        .map_err(|error| format!("Could not encode FigCraft tool arguments: {error}"))?;
+    if argument_bytes.len() > MAX_ARGUMENT_BYTES {
+        return Err("FigCraft tool arguments exceed the 128 KB limit".into());
+    }
+    arguments
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "FigCraft tool arguments must be a JSON object".to_string())
+}
+
+/// Record the user's approval of one specific FigCraft tool call. A newer
+/// approval for the same design task replaces an unused older one.
 #[tauri::command]
-pub async fn call_figcraft_mcp_tool(
+pub fn approve_figcraft_tool_call(
     project_id: String,
     queue_item_id: String,
     tool_name: String,
     arguments: Value,
     state: State<'_, AppState>,
-) -> Result<Value, String> {
-    if tool_name.is_empty() || tool_name.len() > 256 || tool_name.contains('\0') {
-        return Err("Choose a valid FigCraft tool name".into());
-    }
-    let argument_bytes = serde_json::to_vec(&arguments)
-        .map_err(|error| format!("Could not encode FigCraft tool arguments: {error}"))?;
-    if argument_bytes.len() > MAX_ARGUMENT_BYTES {
-        return Err("FigCraft tool arguments exceed the 128 KB limit".into());
-    }
-    let args: Map<String, Value> = arguments
-        .as_object()
-        .cloned()
-        .ok_or_else(|| "FigCraft tool arguments must be a JSON object".to_string())?;
-
+) -> Result<(), String> {
+    validate_tool_request(&tool_name, &arguments)?;
     project_for_memory(&state, &project_id)?;
-    require_approved_queue_item(&state, &project_id, &queue_item_id)?;
-    let executable = resolve_cli_for_state(&state, None)?;
-    let roots = scoped_roots(&state, &project_id)?;
+    require_design_queue_item(&state, &project_id, &queue_item_id)?;
+    tool_call_grants()
+        .lock()
+        .map_err(|_| "FigCraft approvals are unavailable".to_string())?
+        .insert(
+            queue_item_id,
+            ToolCallGrant {
+                project_id,
+                tool_name,
+                arguments,
+                approved_at: chrono::Utc::now(),
+            },
+        );
+    Ok(())
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn grant(minutes_ago: i64, now: chrono::DateTime<chrono::Utc>) -> ToolCallGrant {
+        ToolCallGrant {
+            project_id: "p1".into(),
+            tool_name: "create_node".into(),
+            arguments: json!({"type": "frame", "width": 400}),
+            approved_at: now - chrono::Duration::minutes(minutes_ago),
+        }
+    }
+
+    #[test]
+    fn approval_expires_after_fifteen_minutes() {
+        let now = chrono::Utc::now();
+        let args = json!({"type": "frame", "width": 400});
+        assert!(grant_permits(&grant(5, now), "p1", "create_node", &args, now).is_ok());
+        assert!(grant_permits(&grant(20, now), "p1", "create_node", &args, now).is_err());
+    }
+
+    #[test]
+    fn approval_is_bound_to_tool_arguments_and_project() {
+        let now = chrono::Utc::now();
+        let approved = grant(1, now);
+        let args = json!({"width": 400, "type": "frame"});
+        assert!(grant_permits(&approved, "p1", "create_node", &args, now).is_ok());
+        assert!(grant_permits(&approved, "p1", "save_file", &args, now).is_err());
+        assert!(grant_permits(&approved, "p1", "create_node", &json!({"type": "frame", "width": 401}), now).is_err());
+        assert!(grant_permits(&approved, "p1", "create_node", &json!({"type": "frame"}), now).is_err());
+        assert!(grant_permits(&approved, "p2", "create_node", &args, now).is_err());
+    }
+
+    #[test]
+    fn approval_is_single_use() {
+        let args = json!({"type": "frame", "width": 400});
+        tool_call_grants().lock().unwrap().insert(
+            "single-use-item".into(),
+            ToolCallGrant { approved_at: chrono::Utc::now(), ..grant(0, chrono::Utc::now()) },
+        );
+        assert!(consume_tool_call_grant("single-use-item", "p1", "create_node", &args).is_ok());
+        assert!(consume_tool_call_grant("single-use-item", "p1", "create_node", &args).is_err());
+    }
+
+    #[test]
+    fn design_artifacts_use_the_task_id_only() {
+        assert_eq!(
+            design_artifact_stem("3f2a-9c").unwrap(),
+            "relay-design-3f2a-9c"
+        );
+        assert!(design_artifact_stem("../escape").is_err());
+        assert!(design_artifact_stem("").is_err());
+    }
+}
+
+/// Return a live peer for the project's current session. The global session
+/// lock is released before any tool call so a slow call does not block status
+/// checks or other projects.
+async fn current_session_peer(
+    state: &AppState,
+    project_id: &str,
+) -> Result<(rmcp::service::Peer<RoleClient>, ScopedRoots), String> {
+    let executable = resolve_cli_for_state(state, None)?;
+    let roots = scoped_roots(state, project_id)?;
     verify_registered_root(&roots.project_root)?;
     let mut sessions = sessions().lock().await;
     let is_current = sessions
-        .get(&project_id)
+        .get(project_id)
         .filter(|session| {
             session_is_alive(&session.client)
                 && session.executable == executable
@@ -645,29 +858,36 @@ pub async fn call_figcraft_mcp_tool(
         })
         .is_some();
     if !is_current {
-        if let Some(mut stale) = sessions.remove(&project_id) {
+        if let Some(mut stale) = sessions.remove(project_id) {
             close_client(&mut stale.client).await;
         }
         return Err("Connect FigCraft MCP for this project before calling a tool".into());
     }
-    let session = sessions.get(&project_id).expect("current session exists");
-    let available_tools = fetch_tools(&session.client).await?;
-    if !available_tools.iter().any(|tool| tool.name == tool_name) {
-        return Err("The requested tool is not advertised by this project's FigCraft MCP endpoint".into());
-    }
+    let peer = sessions
+        .get(project_id)
+        .expect("current session exists")
+        .client
+        .peer()
+        .clone();
+    Ok((peer, roots))
+}
 
+async fn call_peer_tool(
+    project_id: &str,
+    peer: &rmcp::service::Peer<RoleClient>,
+    tool_name: String,
+    args: Map<String, Value>,
+) -> Result<Value, String> {
     let response = match timeout(
         REQUEST_TIMEOUT,
-        session
-            .client
-            .call_tool(CallToolRequestParams::new(tool_name).with_arguments(args)),
+        peer.call_tool(CallToolRequestParams::new(tool_name).with_arguments(args)),
     )
     .await
     {
         Ok(Ok(response)) => response,
         Ok(Err(error)) => return Err(format!("FigCraft tool call failed: {error}")),
         Err(_) => {
-            if let Some(mut expired) = sessions.remove(&project_id) {
+            if let Some(mut expired) = sessions_lock_remove(project_id).await {
                 close_client(&mut expired.client).await;
             }
             return Err("FigCraft tool call timed out; Relay closed its MCP session. The design operation's outcome is unknown, so inspect FigCraft before retrying.".into());
@@ -679,6 +899,68 @@ pub async fn call_figcraft_mcp_tool(
         .map_err(|error| format!("Could not bound the FigCraft tool result: {error}"))?;
     if result_bytes.len() > MAX_RESULT_BYTES {
         return Err("FigCraft tool result exceeds Relay's 7 MB response limit".into());
+    }
+    Ok(result)
+}
+
+/// Invoke one advertised FigCraft MCP tool. Every call consumes a grant made by
+/// `approve_figcraft_tool_call` for exactly this tool and these arguments; MCP
+/// read-only annotations are not trusted as an authorization boundary.
+#[tauri::command]
+pub async fn call_figcraft_mcp_tool(
+    project_id: String,
+    queue_item_id: String,
+    tool_name: String,
+    arguments: Value,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let args = validate_tool_request(&tool_name, &arguments)?;
+    project_for_memory(&state, &project_id)?;
+    require_design_queue_item(&state, &project_id, &queue_item_id)?;
+    consume_tool_call_grant(&queue_item_id, &project_id, &tool_name, &arguments)?;
+    let (peer, _) = current_session_peer(&state, &project_id).await?;
+    let available_tools = fetch_tools_from_peer(&peer).await?;
+    if !available_tools.iter().any(|tool| tool.name == tool_name) {
+        return Err("The requested tool is not advertised by this project's FigCraft MCP endpoint".into());
+    }
+    call_peer_tool(&project_id, &peer, tool_name, args).await
+}
+
+/// Render the document a provider saved for a Design task. Relay picks the
+/// tools (`open_file`, `screenshot`) and the path; neither writes to disk.
+#[tauri::command]
+pub async fn preview_figcraft_design(
+    project_id: String,
+    queue_item_id: String,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    project_for_memory(&state, &project_id)?;
+    require_design_queue_item(&state, &project_id, &queue_item_id)?;
+    let (peer, roots) = current_session_peer(&state, &project_id).await?;
+    let document = design_document_path(&roots, &queue_item_id)?;
+    let metadata = std::fs::symlink_metadata(&document)
+        .map_err(|_| "FigCraft has not saved a design for this task yet".to_string())?;
+    if !metadata.is_file() || crate::security::is_link_or_reparse_point(&document)? {
+        return Err("The saved FigCraft design must be a regular file".into());
+    }
+
+    let mut open_args = Map::new();
+    open_args.insert("path".into(), Value::String(document.to_string_lossy().into_owned()));
+    let opened = call_peer_tool(&project_id, &peer, "open_file".into(), open_args).await?;
+    if opened.get("isError").and_then(Value::as_bool) == Some(true) {
+        return Ok(opened);
+    }
+    let mut result = call_peer_tool(&project_id, &peer, "screenshot".into(), Map::new()).await?;
+    let relative = document
+        .strip_prefix(&roots.project_root)
+        .unwrap_or(&document)
+        .to_string_lossy()
+        .replace('\\', "/");
+    if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+        content.push(serde_json::json!({
+            "type": "text",
+            "text": format!("FigCraft document: {relative}"),
+        }));
     }
     Ok(result)
 }

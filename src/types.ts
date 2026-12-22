@@ -1,4 +1,5 @@
-export type WorkspaceMode = "hybrid" | "chat" | "ide" | "design";
+/** "hybrid" is shown as Code. */
+export type WorkspaceMode = "hybrid" | "chat" | "design";
 export type AgentMode = "ask" | "plan" | "agent";
 export type ProviderId = "codex" | "claude" | "cursor";
 export type QueueKind = "implementation" | "code_review" | "ui_review" | "security_review" | "design" | "custom";

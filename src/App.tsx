@@ -1,5 +1,6 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { confirm, open as openDialog } from "@tauri-apps/plugin-dialog";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   Activity,
@@ -23,6 +24,7 @@ import {
   Keyboard,
   KeyRound,
   LockKeyhole,
+  Minus,
   Palette,
   PanelLeftClose,
   PanelRightClose,
@@ -38,6 +40,7 @@ import {
   TerminalSquare,
   Trash2,
   X,
+  ZoomIn,
 } from "lucide-react";
 import { friendlyError, invoke } from "./bridge";
 import TerminalPanel from "./components/TerminalPanel";
@@ -72,6 +75,26 @@ type EditorLayoutSnapshot = { openTabs: string[]; selectedFile: string | null };
 type PaletteCommand = { label: string; detail: string; shortcut: string; dismiss?: boolean; run: () => void };
 const CodeEditor = lazy(() => import("./components/CodeEditor"));
 
+const UI_ZOOM_KEY = "relay.ui-zoom";
+const UI_ZOOM_MIN = 0.8;
+const UI_ZOOM_MAX = 1.5;
+const UI_ZOOM_STEP = 0.1;
+const UI_ZOOM_DEFAULT = 1;
+const TERMINAL_BASE_FONT_SIZE = 13;
+
+function clampUiZoom(value: number) {
+  return Math.min(UI_ZOOM_MAX, Math.max(UI_ZOOM_MIN, Math.round(value * 10) / 10));
+}
+
+function readUiZoom(): number {
+  try {
+    const saved = Number(localStorage.getItem(UI_ZOOM_KEY));
+    return Number.isFinite(saved) && saved > 0 ? clampUiZoom(saved) : UI_ZOOM_DEFAULT;
+  } catch {
+    return UI_ZOOM_DEFAULT;
+  }
+}
+
 function readEditorLayout(projectId: string): EditorLayoutSnapshot {
   try {
     const saved = localStorage.getItem(`relay.editor-layout.${projectId}`);
@@ -93,11 +116,15 @@ const providerLabels: Record<ProviderId, string> = {
 };
 
 const workspaceLabels: Record<WorkspaceMode, string> = {
-  hybrid: "Hybrid",
   chat: "Chat",
-  ide: "IDE",
+  hybrid: "Code",
   design: "Design",
 };
+
+// window.confirm is async inside Tauri, so every confirmation has to be awaited.
+const confirmAction = (message: string) => confirm(message, { title: "Relay", kind: "warning" });
+
+const workspaceModes: WorkspaceMode[] = ["chat", "hybrid", "design"];
 
 const kindLabels: Record<string, string> = {
   implementation: "Implement",
@@ -210,6 +237,7 @@ function App() {
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [startingRunItemId, setStartingRunItemId] = useState<string | null>(null);
   const continueReviewBatchRef = useRef<(itemId: string) => Promise<void>>(async () => undefined);
+  const showDesignPreviewRef = useRef<(itemId: string) => void>(() => undefined);
   const advancingReviewBatchItems = useRef(new Set<string>());
   const resumeReviewBatchesRef = useRef<(projectId: string) => Promise<void>>(async () => undefined);
   const pendingReviewResumeProjects = useRef(new Set<string>());
@@ -231,6 +259,7 @@ function App() {
   const [sidePanelOpen, setSidePanelOpen] = useState(true);
   const [queuePanelOpen, setQueuePanelOpen] = useState(true);
   const [terminalOpen, setTerminalOpen] = useState(true);
+  const [uiZoom, setUiZoom] = useState(readUiZoom);
   const [paletteMode, setPaletteMode] = useState<"files" | "commands" | "help" | null>(null);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [editorFocusRequest, setEditorFocusRequest] = useState(0);
@@ -250,6 +279,22 @@ function App() {
   const dirtyTabs = openTabs.filter((path) => fileContents[path] !== savedFileContents[path]);
   const editorLayoutLoading = Boolean(activeProject && editorLayoutReadyProjectId !== activeProject.id && !editorLayoutError);
   const providerReady = isProviderAuthenticated(providers.find((item) => item.id === provider));
+  const uiZoomPercent = Math.round(uiZoom * 100);
+  const terminalFontSize = Math.round(TERMINAL_BASE_FONT_SIZE * uiZoom);
+
+  // Layout effect so the root font-size is applied before child effects (xterm fit) measure.
+  useLayoutEffect(() => {
+    document.documentElement.style.fontSize = uiZoomPercent + "%";
+    try {
+      localStorage.setItem(UI_ZOOM_KEY, String(uiZoom));
+    } catch {
+      // Zoom still applies for this session when storage is unavailable.
+    }
+  }, [uiZoom, uiZoomPercent]);
+
+  const zoomIn = useCallback(() => setUiZoom((zoom) => clampUiZoom(zoom + UI_ZOOM_STEP)), []);
+  const zoomOut = useCallback(() => setUiZoom((zoom) => clampUiZoom(zoom - UI_ZOOM_STEP)), []);
+  const resetZoom = useCallback(() => setUiZoom(UI_ZOOM_DEFAULT), []);
 
   const updateFileContent = useCallback((value: string) => {
     if (!selectedFile || projectTransitioningRef.current || editorLayoutReadyProjectId !== activeProject?.id) return;
@@ -327,7 +372,8 @@ function App() {
             : items[0] ?? null;
         setActiveProject(restoredProject);
         if (savedSettings) {
-          setWorkspace(savedSettings.workspaceMode);
+          // "ide" was merged into Code; older saved settings may still hold it.
+          setWorkspace((savedSettings.workspaceMode as string) === "ide" ? "hybrid" : savedSettings.workspaceMode);
           setProvider(savedSettings.selectedProvider);
           setAgentMode(savedSettings.agentMode);
           setFigcraftExecutable(savedSettings.figcraftExecutable ?? "");
@@ -518,6 +564,7 @@ function App() {
         );
         if (event.kind === "complete") {
           void continueReviewBatchRef.current(event.itemId);
+          showDesignPreviewRef.current(event.itemId);
         }
       }
     })
@@ -550,6 +597,30 @@ function App() {
     };
   }, [activeProject?.id, figcraft?.connected]);
 
+  const unsavedCountRef = useRef(0);
+  unsavedCountRef.current = dirtyTabs.length;
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: UnlistenFn | undefined;
+    getCurrentWindow()
+      .onCloseRequested(async (event) => {
+        const count = unsavedCountRef.current;
+        if (count === 0) return;
+        const discard = await confirmAction(`Close Relay and discard unsaved changes in ${count} file${count === 1 ? "" : "s"}?`);
+        if (!discard) event.preventDefault();
+      })
+      .then((cleanup) => {
+        if (disposed) cleanup();
+        else unlisten = cleanup;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   const openProject = async () => {
     if (projectTransitioningRef.current) return;
     projectTransitioningRef.current = true;
@@ -557,7 +628,7 @@ function App() {
     try {
       const path = await openDialog({ directory: true, multiple: false, title: "Open project folder" });
       if (typeof path !== "string") return;
-      if (dirtyTabs.length > 0 && !window.confirm(`Discard unsaved changes in ${dirtyTabs.length} open file${dirtyTabs.length === 1 ? "" : "s"}?`)) return;
+      if (dirtyTabs.length > 0 && !(await confirmAction(`Discard unsaved changes in ${dirtyTabs.length} open file${dirtyTabs.length === 1 ? "" : "s"}?`))) return;
       projectGeneration.current += 1;
       fileSelectionRequest.current += 1;
       setBusy(true);
@@ -583,12 +654,12 @@ function App() {
     }
   };
 
-  const switchProject = (projectId: string) => {
+  const switchProject = async (projectId: string) => {
     if (projectTransitioningRef.current) return;
     const project = projects.find((item) => item.id === projectId);
     if (project) {
       if (project.id === activeProject?.id) return;
-      if (dirtyTabs.length > 0 && !window.confirm(`Discard unsaved changes in ${dirtyTabs.length} open file${dirtyTabs.length === 1 ? "" : "s"}?`)) return;
+      if (dirtyTabs.length > 0 && !(await confirmAction(`Discard unsaved changes in ${dirtyTabs.length} open file${dirtyTabs.length === 1 ? "" : "s"}?`))) return;
       projectGeneration.current += 1;
       fileSelectionRequest.current += 1;
       setEditorLayoutError(null);
@@ -636,10 +707,10 @@ function App() {
     setSelectedFile(path);
   };
 
-  const closeFile = (path: string) => {
+  const closeFile = async (path: string) => {
     if (!activeProject || editorLayoutReadyProjectId !== activeProject.id) return;
     const fileIsDirty = fileContents[path] !== savedFileContents[path];
-    if (fileIsDirty && !window.confirm("Close this file without saving its changes?")) return;
+    if (fileIsDirty && !(await confirmAction("Close this file without saving its changes?"))) return;
     const currentIndex = openTabs.indexOf(path);
     const nextTabs = openTabs.filter((entry) => entry !== path);
     setOpenTabs(nextTabs);
@@ -704,7 +775,7 @@ function App() {
     const confirmation = unsavedCount
       ? "Move “" + name + "” and discard unsaved changes in " + unsavedCount + " open file" + (unsavedCount === 1 ? "" : "s") + " to the Windows Recycle Bin?"
       : "Move “" + name + "” to the Windows Recycle Bin?";
-    if (!window.confirm(confirmation)) return false;
+    if (!(await confirmAction(confirmation))) return false;
     const projectId = activeProject.id;
     const currentGeneration = projectGeneration.current;
     fileSelectionRequest.current += 1;
@@ -946,6 +1017,7 @@ function App() {
       }
       if (terminalEvent?.kind === "complete") {
         void continueReviewBatchRef.current(item.id);
+        if (item.kind === "design") showDesignPreviewRef.current(item.id);
       }
     } catch (value) {
       pendingCancelItemIds.current.delete(item.id);
@@ -1043,7 +1115,8 @@ function App() {
       setQueue((items) => items.map((item) => (item.id === updated.id ? updated : item)));
       setApprovalItem(null);
       if (approved && approvalPurpose === "figcraft") {
-        setNotice("Design task approved for FigCraft. You can run a FigCraft tool here or start the agent from the queue.");
+        setNotice("Design task approved. Connecting to FigCraft…");
+        void runDesignTask(updated);
       } else {
         setNotice(approved ? "Task approved. Starting the agent…" : "Agent run declined.");
         if (approved) await startAgentRun(updated);
@@ -1275,6 +1348,15 @@ function App() {
     setNotice("Connection status refreshed.");
   };
 
+  const signInProvider = async (providerId: ProviderId) => {
+    try {
+      await invoke("start_provider_login", { provider: providerId });
+      setNotice("Finish signing in in the new window, then press refresh.");
+    } catch (value) {
+      reportError(value);
+    }
+  };
+
   const selectFigcraftExecutable = async () => {
     try {
       const path = await openDialog({
@@ -1358,6 +1440,12 @@ function App() {
     try {
       setBusy(true);
       setError(null);
+      await invoke("approve_figcraft_tool_call", {
+        projectId: activeProject.id,
+        queueItemId,
+        toolName,
+        arguments: argumentsObject,
+      });
       const result = await invoke<FigCraftToolResult>("call_figcraft_mcp_tool", {
         projectId: activeProject.id,
         queueItemId,
@@ -1367,11 +1455,41 @@ function App() {
       setFigcraftToolResult(result);
       setFigcraftResultQueueItemId(queueItemId);
       setNotice(result.isError
-        ? "FigCraft returned an error. The approved task remains available for retry."
+        ? "FigCraft returned an error. Approve the action again to retry."
         : "FigCraft returned a tool result in the design canvas.");
       return result;
     } catch (value) {
       reportError(value);
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // One-click path: connect to FigCraft and read its tools without opening Settings.
+  // Roots are still required; when they are missing the user is sent to Settings once.
+  const connectFigcraftForDesign = async (): Promise<FigCraftMcpTool[] | null> => {
+    if (!activeProject) return null;
+    try {
+      setBusy(true);
+      setError(null);
+      const result = await invoke<IntegrationStatus>("connect_figcraft", {
+        projectId: activeProject.id,
+        executablePath: figcraftExecutable.trim() || undefined,
+      });
+      setFigcraft(result);
+      if (!result.connected) {
+        setFigcraftTools(null);
+        setError(result.message ?? "The FigCraft MCP handshake did not complete.");
+        setSettingsOpen(true);
+        return null;
+      }
+      const list = await invoke<FigCraftToolsResponse>("list_figcraft_mcp_tools", { projectId: activeProject.id });
+      setFigcraftTools(list);
+      return list.tools;
+    } catch (value) {
+      reportError(value);
+      setSettingsOpen(true);
       return null;
     } finally {
       setBusy(false);
@@ -1387,25 +1505,34 @@ function App() {
       setError("Approve this design task before sending it to FigCraft.");
       return;
     }
-    if (!figcraft?.connected) {
-      setError("Connect FigCraft in Settings before running a design task.");
-      setSettingsOpen(true);
-      return;
+    // Relay's own session renders the preview; the provider gets its own
+    // FigCraft MCP server and builds the design with FigCraft's tools.
+    if (!figcraft?.connected && !(await connectFigcraftForDesign())) return;
+    setWorkspace("design");
+    await startAgentRun(item);
+  };
+
+  const showDesignPreview = async (item: QueueItem) => {
+    if (!activeProject || item.projectId !== activeProject.id || item.kind !== "design") return;
+    try {
+      if (!figcraft?.connected && !(await connectFigcraftForDesign())) return;
+      setBusy(true);
+      const result = await invoke<FigCraftToolResult>("preview_figcraft_design", {
+        projectId: activeProject.id,
+        queueItemId: item.id,
+      });
+      setFigcraftToolResult(result);
+      setFigcraftResultQueueItemId(item.id);
+      if (result.isError) setError("FigCraft could not open the saved design.");
+    } catch (value) {
+      reportError(value);
+    } finally {
+      setBusy(false);
     }
-    const tool = chooseDesignTool(figcraftTools?.tools ?? []);
-    if (!tool) {
-      setError("Relay could not identify one supported design action. Choose a tool in Settings → Advanced MCP tools.");
-      setSettingsOpen(true);
-      return;
-    }
-    const argumentsObject = buildDesignToolArguments(tool, item.prompt, activeProject);
-    if (!argumentsObject) {
-      setError("This FigCraft action needs arguments Relay cannot infer safely. Review the schema in Settings → Advanced MCP tools.");
-      setSettingsOpen(true);
-      return;
-    }
-    const result = await runFigcraftTool(item.id, tool.name, argumentsObject);
-    if (result && !result.isError) await changeQueueStatus(item, "done");
+  };
+  showDesignPreviewRef.current = (itemId: string) => {
+    const item = queue.find((current) => current.id === itemId);
+    if (item?.kind === "design") void showDesignPreview(item);
   };
 
   const createDesignHandoff = () => {
@@ -1451,11 +1578,13 @@ function App() {
   }, []);
 
   const paletteCommands: PaletteCommand[] = [
-    { label: "Switch to Hybrid", detail: "Show editor, chat, and prompt queue", shortcut: "Alt+1", run: () => setWorkspace("hybrid") },
-    { label: "Switch to Chat", detail: "Focus on the agent conversation", shortcut: "Alt+2", run: () => setWorkspace("chat") },
-    { label: "Switch to IDE", detail: "Show the traditional editor workspace", shortcut: "Alt+3", run: () => setWorkspace("ide") },
-    { label: "Switch to Design", detail: "Open the FigCraft design workspace", shortcut: "Alt+4", run: () => setWorkspace("design") },
+    { label: "Switch to Chat", detail: "Agent conversation only", shortcut: "Alt+1", run: () => setWorkspace("chat") },
+    { label: "Switch to Code", detail: "Editor, chat, and queue", shortcut: "Alt+2", run: () => setWorkspace("hybrid") },
+    { label: "Switch to Design", detail: "FigCraft design", shortcut: "Alt+3", run: () => setWorkspace("design") },
     { label: "Toggle terminal", detail: "Show or hide the integrated terminal", shortcut: "Ctrl+`", run: () => setTerminalOpen((open) => !open) },
+    { label: "Zoom in", detail: "Make text and the interface larger (" + uiZoomPercent + "%)", shortcut: "Ctrl+=", dismiss: false, run: zoomIn },
+    { label: "Zoom out", detail: "Make text and the interface smaller (" + uiZoomPercent + "%)", shortcut: "Ctrl+-", dismiss: false, run: zoomOut },
+    { label: "Reset zoom", detail: "Return the view to 100%", shortcut: "Ctrl+0", run: resetZoom },
     { label: "Open project folder", detail: "Choose a local project folder", shortcut: "", run: () => void openProject() },
     { label: "Show Explorer", detail: "Browse project files", shortcut: "", run: () => { setActivity("explorer"); setSidePanelOpen(true); } },
     { label: "Show Search", detail: "Search text in the active project", shortcut: "", run: () => { setActivity("search"); setSidePanelOpen(true); } },
@@ -1475,6 +1604,23 @@ function App() {
         closePalette();
         return;
       }
+      if (event.ctrlKey && !event.altKey && !event.metaKey) {
+        if (event.key === "=" || event.key === "+" || event.code === "NumpadAdd") {
+          event.preventDefault();
+          zoomIn();
+          return;
+        }
+        if (event.key === "-" || event.key === "_" || event.code === "NumpadSubtract") {
+          event.preventDefault();
+          zoomOut();
+          return;
+        }
+        if (event.key === "0" || event.code === "Numpad0") {
+          event.preventDefault();
+          resetZoom();
+          return;
+        }
+      }
       if (paletteMode || memoryOpen || approvalItem || editingQueueItem) return;
 
       if (event.ctrlKey && event.shiftKey && key === "p") {
@@ -1492,9 +1638,9 @@ function App() {
         setTerminalOpen((open) => !open);
         return;
       }
-      if (event.altKey && !event.ctrlKey && /^[1-4]$/.test(event.key)) {
+      if (event.altKey && !event.ctrlKey && /^[1-3]$/.test(event.key)) {
         event.preventDefault();
-        setWorkspace((["hybrid", "chat", "ide", "design"] as WorkspaceMode[])[Number(event.key) - 1]);
+        setWorkspace(workspaceModes[Number(event.key) - 1]);
         return;
       }
       if (event.ctrlKey && key === "s" && target?.closest(".editor-pane") && !target.closest(".terminal-panel")) {
@@ -1552,7 +1698,7 @@ function App() {
           setNotice("Stop the active task before removing it from the queue.");
           return;
         }
-        if (window.confirm("Remove “" + item.title + "” from the prompt queue?")) void deleteQueueItem(item);
+        void confirmAction("Remove “" + item.title + "” from the prompt queue?").then((ok) => { if (ok) void deleteQueueItem(item); });
       }
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -1576,6 +1722,9 @@ function App() {
     selectedFile,
     startingRunItemId,
     toggleQueuePause,
+    zoomIn,
+    zoomOut,
+    resetZoom,
   ]);
 
   return (
@@ -1678,6 +1827,7 @@ function App() {
               onSelectProvider={setProvider}
               figcraft={figcraft}
               onRefresh={refreshConnections}
+              onSignIn={signInProvider}
             />
           )}
         </aside>
@@ -1692,7 +1842,7 @@ function App() {
             <span className="titlebar-location">{activeProject?.name ?? "No project open"}</span>
           </div>
           <div className="workspace-tabs" role="tablist" aria-label="Workspace layout">
-            {(["hybrid", "chat", "ide", "design"] as WorkspaceMode[]).map((mode, index) => (
+            {workspaceModes.map((mode, index) => (
               <button
                 role="tab"
                 aria-selected={workspace === mode}
@@ -1703,7 +1853,6 @@ function App() {
               >
                 {mode === "hybrid" && <RelayIcon name="hybrid" size={16} active={workspace === mode} />}
                 {mode === "chat" && <RelayIcon name="chat" size={16} active={workspace === mode} />}
-                {mode === "ide" && <RelayIcon name="ide" size={16} active={workspace === mode} />}
                 {mode === "design" && <RelayIcon name="design" size={16} active={workspace === mode} />}
                 {workspaceLabels[mode]}
               </button>
@@ -1716,6 +1865,14 @@ function App() {
                 local project
               </span>
             )}
+            <ZoomControl
+              percent={uiZoomPercent}
+              canZoomIn={uiZoom < UI_ZOOM_MAX}
+              canZoomOut={uiZoom > UI_ZOOM_MIN}
+              onZoomIn={zoomIn}
+              onZoomOut={zoomOut}
+              onReset={resetZoom}
+            />
             <button className="top-button" onClick={openProject} disabled={busy}>
               <Plus size={14} />
               Open folder
@@ -1772,13 +1929,15 @@ function App() {
             onCreateDesignFromConversation={createDesignFromConversation}
             onAuthorizeDesignTask={authorizeDesignTask}
             onRunDesignTask={runDesignTask}
+            onShowDesignPreview={showDesignPreview}
             onRetryDesignTask={retryQueueItem}
             onResumeDesignQueue={toggleQueuePause}
             onCreateHandoff={createDesignHandoff}
             onOpenSettings={() => setSettingsOpen(true)}
+            onConnectFigcraft={() => void connectFigcraftForDesign()}
           />
         ) : (
-          <div className={"workbench " + (workspace === "chat" ? "chat-only" : workspace === "ide" ? "ide-only" : "hybrid-layout")}>
+          <div className={"workbench " + (workspace === "chat" ? "chat-only" : "hybrid-layout")}>
             {workspace !== "chat" && (
               <div className="editor-column">
                 <EditorPane
@@ -1806,34 +1965,33 @@ function App() {
                   onContentChange={updateFileContent}
                   onSave={saveFile}
                   onToggleTerminal={() => setTerminalOpen((open) => !open)}
+                  terminalFontSize={terminalFontSize}
                 />
               </div>
             )}
-            {workspace !== "ide" && (
-              <ChatWorkspace
-                project={activeProject}
-                provider={provider}
-                providers={providers}
-                agentMode={agentMode}
-                runSession={selectedQueueItem ? runSessions[selectedQueueItem.id] ?? null : null}
-                userPrompt={selectedQueueItem?.prompt ?? null}
-                activeRunId={activeRunId}
-                startingRunItemId={startingRunItemId}
-                respondingPermissionIds={respondingPermissionIds}
-                resolvedPermissionIds={resolvedPermissionIds}
-                prompt={prompt}
-                busy={busy}
-                onProviderChange={setProvider}
-                onModeChange={setAgentMode}
-                onPromptChange={setPrompt}
-                onStack={stackImplementation}
-                onSendNow={sendPromptNow}
-                onStackWithReviews={stackReviews}
-                providerReady={providerReady}
-                onPermissionChoice={answerAgentPermission}
-                onCancelRun={cancelAgentRun}
-              />
-            )}
+            <ChatWorkspace
+              project={activeProject}
+              provider={provider}
+              providers={providers}
+              agentMode={agentMode}
+              runSession={selectedQueueItem ? runSessions[selectedQueueItem.id] ?? null : null}
+              userPrompt={selectedQueueItem?.prompt ?? null}
+              activeRunId={activeRunId}
+              startingRunItemId={startingRunItemId}
+              respondingPermissionIds={respondingPermissionIds}
+              resolvedPermissionIds={resolvedPermissionIds}
+              prompt={prompt}
+              busy={busy}
+              onProviderChange={setProvider}
+              onModeChange={setAgentMode}
+              onPromptChange={setPrompt}
+              onStack={stackImplementation}
+              onSendNow={sendPromptNow}
+              onStackWithReviews={stackReviews}
+              providerReady={providerReady}
+              onPermissionChoice={answerAgentPermission}
+              onCancelRun={cancelAgentRun}
+            />
             {queuePanelOpen ? (
               <QueuePanel
                 items={queue}
@@ -1900,6 +2058,12 @@ function App() {
           onRefresh={refreshFigcraft}
           onSaveRoots={saveFigcraftRoots}
           onRunFigcraftTool={runFigcraftTool}
+          zoomPercent={uiZoomPercent}
+          canZoomIn={uiZoom < UI_ZOOM_MAX}
+          canZoomOut={uiZoom > UI_ZOOM_MIN}
+          onZoomIn={zoomIn}
+          onZoomOut={zoomOut}
+          onResetZoom={resetZoom}
           onClose={() => setSettingsOpen(false)}
         />
       )}
@@ -1958,6 +2122,36 @@ function App() {
   );
 }
 
+function ZoomControl({
+  percent,
+  canZoomIn,
+  canZoomOut,
+  onZoomIn,
+  onZoomOut,
+  onReset,
+}: {
+  percent: number;
+  canZoomIn: boolean;
+  canZoomOut: boolean;
+  onZoomIn: () => void;
+  onZoomOut: () => void;
+  onReset: () => void;
+}) {
+  return (
+    <div className="zoom-control" role="group" aria-label="View zoom">
+      <button onClick={onZoomOut} disabled={!canZoomOut} title="Zoom out (Ctrl+-)" aria-label="Zoom out">
+        <Minus size={13} />
+      </button>
+      <button className="zoom-reset" onClick={onReset} title="Reset view (Ctrl+0)" aria-label={"Zoom " + percent + "%, reset to 100%"}>
+        {percent}%
+      </button>
+      <button onClick={onZoomIn} disabled={!canZoomIn} title="Zoom in (Ctrl+=)" aria-label="Zoom in">
+        <Plus size={13} />
+      </button>
+    </div>
+  );
+}
+
 function CommandPalette({
   mode,
   query,
@@ -1992,11 +2186,13 @@ function CommandPalette({
   const shortcuts = [
     { keys: "Ctrl+P", label: "Quick open a project file" },
     { keys: "Ctrl+Shift+P", label: "Open the command palette" },
-    { keys: "Alt+1", label: "Switch to Hybrid workspace" },
-    { keys: "Alt+2", label: "Switch to Chat workspace" },
-    { keys: "Alt+3", label: "Switch to IDE workspace" },
-    { keys: "Alt+4", label: "Switch to Design workspace" },
+    { keys: "Alt+1", label: "Switch to Chat" },
+    { keys: "Alt+2", label: "Switch to Code" },
+    { keys: "Alt+3", label: "Switch to Design" },
     { keys: "Ctrl+`", label: "Toggle the integrated terminal" },
+    { keys: "Ctrl+= / Ctrl++", label: "Zoom in (larger text and interface)" },
+    { keys: "Ctrl+-", label: "Zoom out (smaller text and interface)" },
+    { keys: "Ctrl+0", label: "Reset zoom to 100%" },
     { keys: "Ctrl+S", label: "Save the active file" },
     { keys: "Ctrl+W", label: "Close the active editor tab" },
     { keys: "Ctrl+Tab", label: "Select the next editor tab" },
@@ -2664,12 +2860,14 @@ function AgentsPanel({
   onSelectProvider,
   figcraft,
   onRefresh,
+  onSignIn,
 }: {
   providers: ProviderStatus[];
   activeProvider: ProviderId;
   onSelectProvider: (provider: ProviderId) => void;
   figcraft: IntegrationStatus | null;
   onRefresh: () => void;
+  onSignIn: (provider: ProviderId) => void;
 }) {
   return (
     <div className="activity-panel">
@@ -2678,15 +2876,31 @@ function AgentsPanel({
         {(["codex", "claude", "cursor"] as ProviderId[]).map((id) => {
           const status = providers.find((item) => item.id === id);
           return (
-            <button
+            <div
+              role="button"
+              tabIndex={0}
               className={activeProvider === id ? "provider-card selected" : "provider-card"}
               key={id}
               onClick={() => onSelectProvider(id)}
+              onKeyDown={(event) => {
+                if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
+                  event.preventDefault();
+                  onSelectProvider(id);
+                }
+              }}
             >
               <ProviderMark provider={id} />
-              <span><strong>{providerLabels[id]}</strong><small>{status?.installed ? status.authentication ?? "Authentication unknown" : status?.installHint ?? "Not detected"}</small></span>
-              <span className={isProviderAuthenticated(status) ? "tiny-state ready" : "tiny-state"}>{providerState(status)}</span>
-            </button>
+              <span><strong>{providerLabels[id]}</strong><small>{status?.installed ? (isProviderAuthenticated(status) ? "Signed in" : status.authentication?.startsWith("Not signed in") ? "Not signed in" : "Sign-in not checked") : "Not detected"}</small></span>
+              {status?.installed && !isProviderAuthenticated(status) ? (
+                <button
+                  className="tiny-state action"
+                  onClick={(event) => { event.stopPropagation(); onSignIn(id); }}
+                  title="Open the provider's own sign-in window"
+                >SIGN IN</button>
+              ) : (
+                <span className={isProviderAuthenticated(status) ? "tiny-state ready" : "tiny-state"}>{providerState(status)}</span>
+              )}
+            </div>
           );
         })}
       </div>
@@ -2721,6 +2935,7 @@ function EditorPane({
   onContentChange,
   onSave,
   onToggleTerminal,
+  terminalFontSize,
 }: {
   project: Project;
   selectedFile: string | null;
@@ -2742,6 +2957,7 @@ function EditorPane({
   onContentChange: (content: string) => void;
   onSave: () => void;
   onToggleTerminal: () => void;
+  terminalFontSize: number;
 }) {
   const editorPaneRef = useRef<HTMLElement | null>(null);
 
@@ -2824,7 +3040,7 @@ function EditorPane({
           <span className="terminal-project-path">{displayProjectPath(project.path)}</span>
           <button className="bottom-close" aria-label={terminalOpen ? "Hide terminal panel" : "Show terminal panel"} title={terminalOpen ? "Hide terminal · Ctrl+`" : "Show terminal · Ctrl+`"} onClick={onToggleTerminal}><ChevronDown size={13} /></button>
         </div>
-        <TerminalPanel projectId={project.id} projectName={project.name} />
+        <TerminalPanel projectId={project.id} projectName={project.name} fontSize={terminalFontSize} />
       </div>
     </section>
   );
@@ -2859,9 +3075,11 @@ function ChatWorkspace({
   onCreateDesignFromConversation,
   onAuthorizeDesignTask,
   onRunDesignTask,
+  onShowDesignPreview,
   onRetryDesignTask,
   onResumeDesignQueue,
   onOpenSettings,
+  onConnectFigcraft,
 }: {
   project: Project;
   provider: ProviderId;
@@ -2891,9 +3109,11 @@ function ChatWorkspace({
   onCreateDesignFromConversation?: (request: string, response: string) => void;
   onAuthorizeDesignTask?: (item: QueueItem) => void;
   onRunDesignTask?: (item: QueueItem) => void;
+  onShowDesignPreview?: (item: QueueItem) => void;
   onRetryDesignTask?: (item: QueueItem) => void;
   onResumeDesignQueue?: () => void;
   onOpenSettings?: () => void;
+  onConnectFigcraft?: () => void;
 }) {
   const threadRef = useRef<HTMLDivElement | null>(null);
   const [conversationMessages, setConversationMessages] = useState<ConversationMessage[]>([]);
@@ -3017,7 +3237,7 @@ function ChatWorkspace({
                     <RelayIcon name="approval" size={16} /> {item.status === "awaiting_approval" ? "Review" : "Approve"}
                   </button>
                 ) : item.status === "approved" ? (
-                  <button className="primary-button" onClick={() => onRunDesignTask?.(item)} disabled={busy || !figcraftConnected}>
+                  <button className="primary-button" onClick={() => onRunDesignTask?.(item)} disabled={busy || Boolean(activeRunId) || Boolean(startingRunItemId)}>
                     <RelayIcon name="design" size={16} /> Create in FigCraft
                   </button>
                 ) : item.status === "running" ? (
@@ -3025,7 +3245,9 @@ function ChatWorkspace({
                 ) : item.status === "paused" ? (
                   <button className="secondary-button" onClick={onResumeDesignQueue} disabled={busy}>Resume</button>
                 ) : item.status === "done" ? (
-                  <span className="design-task-ready"><RelayIcon name="complete" size={16} /> Design ready</span>
+                  <button className="secondary-button" onClick={() => onShowDesignPreview?.(item)} disabled={busy}>
+                    <RelayIcon name="complete" size={16} /> Show design
+                  </button>
                 ) : (
                   <button className="secondary-button" onClick={() => onRetryDesignTask?.(item)} disabled={busy || !!item.hasRetry}>
                     {item.hasRetry ? "Retry queued" : "Queue again"}
@@ -3038,8 +3260,9 @@ function ChatWorkspace({
         {designMode && !figcraftConnected && (
           <div className="design-figcraft-callout">
             <KeyRound size={14} />
-            <span>Connect FigCraft and set this project's access roots before running a design task.</span>
-            <button className="secondary-button" onClick={onOpenSettings}>Open Settings</button>
+            <span>FigCraft not connected</span>
+            <button className="secondary-button" onClick={onConnectFigcraft} disabled={busy}>Connect FigCraft</button>
+            <button className="secondary-button" onClick={onOpenSettings}>Settings</button>
           </div>
         )}
         {!runSession && (
@@ -3048,8 +3271,8 @@ function ChatWorkspace({
             <div>
               <strong>{designMode ? "Start with the outcome" : "Workspace ready"}</strong>
               <p>{designMode
-                ? "Tell the agent who uses this screen, what they need to do, and any visual references. You can turn a response into a FigCraft task after reviewing it."
-                : "Ask and Plan are read-only. Send a prompt now for a streamed response, or stack it with other work. Agent tasks wait for your approval."}</p>
+                ? "Describe the screen you want."
+                : "Ask or plan freely. Agent tasks need your approval."}</p>
             </div>
           </div>
         )}
@@ -3179,8 +3402,8 @@ function ChatWorkspace({
         <div className="composer-footnote">
           <LockKeyhole size={12} />
           {isProviderAuthenticated(providers.find((item) => item.id === provider))
-            ? "Provider is authenticated locally. Prompt and project context are sent when you send now or start a queued task."
-            : "Provider status: " + providerStateLabel(providers.find((item) => item.id === provider)) + ". Queued prompts are saved on this device."}
+            ? "Sent to your provider only when you run."
+            : "Provider: " + providerStateLabel(providers.find((item) => item.id === provider)) + ". Prompts stay on this device."}
         </div>
       </div>
     </section>
@@ -3258,7 +3481,7 @@ function AgentEventCard({
           <pre className="permission-input">{formatJson(event.rawInput)}</pre>
         )}
         {restricted ? (
-          <div className="permission-blocked-note">This is a read-only task. Relay rejects ACP permission requests for changes or commands in Ask and Plan mode.</div>
+          <div className="permission-blocked-note">Read-only task: changes are blocked.</div>
         ) : (
           <div className="permission-options">
             {resolved ? (
@@ -3495,8 +3718,7 @@ function QueuePanel({
         ) : (
           <div className="queue-empty">
             <div className="queue-empty-icon"><RelayIcon name="queue" size={20} /></div>
-            <strong>Your queue is clear</strong>
-            <p>Stack implementation prompts and add code, UI, or security reviews after them.</p>
+            <strong>Queue is empty</strong>
           </div>
         )}
       </div>
@@ -3521,7 +3743,7 @@ function QueuePanel({
       <div className="queue-footer">
         <div className="queue-footer-note">
           <RelayIcon name="approval" size={16} />
-          <span>One task at a time. Agent tasks need approval before the provider starts.</span>
+          <span>One task at a time. Agent tasks need approval.</span>
         </div>
         <button
           className="run-queue-button"
@@ -3532,7 +3754,6 @@ function QueuePanel({
           <RelayIcon name="run" size={16} />
           {footerLabel}
         </button>
-        <p>Ask, Plan, and review tasks run without write permissions. Tasks after this one wait.</p>
       </div>
     </aside>
   );
@@ -3568,10 +3789,12 @@ function DesignWorkspace({
   onCreateDesignFromConversation,
   onAuthorizeDesignTask,
   onRunDesignTask,
+  onShowDesignPreview,
   onRetryDesignTask,
   onResumeDesignQueue,
   onCreateHandoff,
   onOpenSettings,
+  onConnectFigcraft,
 }: {
   project: Project;
   figcraft: IntegrationStatus | null;
@@ -3602,10 +3825,12 @@ function DesignWorkspace({
   onCreateDesignFromConversation: (request: string, response: string) => void;
   onAuthorizeDesignTask: (item: QueueItem) => void;
   onRunDesignTask: (item: QueueItem) => void;
+  onShowDesignPreview: (item: QueueItem) => void;
   onRetryDesignTask: (item: QueueItem) => void;
   onResumeDesignQueue: () => void;
   onCreateHandoff: () => void;
   onOpenSettings: () => void;
+  onConnectFigcraft: () => void;
 }) {
   const [frameWidth, setFrameWidth] = useState<"desktop" | "tablet" | "mobile">("desktop");
   const designTasks = useMemo(
@@ -3625,13 +3850,13 @@ function DesignWorkspace({
         <div>
           <div className="eyebrow"><RelayIcon name="design" size={16} /> DESIGN MODE</div>
           <h1>Design with FigCraft</h1>
-          <p>Talk through the screen, review the brief, then approve a FigCraft action when it is ready.</p>
+          <p>Describe the screen, then approve to build it.</p>
         </div>
         <div className={figcraft?.connected ? "figcraft-state connected" : "figcraft-state"}>
           <span className="status-led" />
           <div>
             <strong>FigCraft · {figcraftState}</strong>
-            <small>{figcraft?.message ?? figcraft?.executableName ?? "Set up the local FigCraft connection in Settings."}</small>
+            <small>{figcraft?.message ?? figcraft?.executableName ?? "Not set up yet."}</small>
           </div>
           <button className="secondary-button" onClick={onOpenSettings}><Settings2 size={12} /> Settings</button>
         </div>
@@ -3657,13 +3882,13 @@ function DesignWorkspace({
               <div className={"design-empty-frame " + frameWidth}>
                 <div className="design-empty-mark"><RelayIcon name="design" size={22} /></div>
                 <h2>{figcraftToolResult && !resultBelongsToProject ? "Open a design task to see its preview" : "Your design will appear here"}</h2>
-                <p>Describe the screen in chat. After you approve a design task, Relay can send it to a supported FigCraft action and show the returned preview here.</p>
+                <p>Describe the screen in chat.</p>
                 <button className="secondary-button" onClick={onOpenSettings}><Settings2 size={13} /> FigCraft settings</button>
               </div>
             )}
           </div>
           <div className="design-canvas-footer">
-            <span><LockKeyhole size={12} /> {resultTask ? "Result from " + resultTask.title : "Local FigCraft MCP · approval required"}</span>
+            <span><LockKeyhole size={12} /> {resultTask ? "Result from " + resultTask.title : "Approval required"}</span>
             {handoffAvailable && (
               <button className="secondary-button" onClick={onCreateHandoff} disabled={busy}>
                 <RelayIcon name="ide" size={16} /> Send design to implementation
@@ -3671,7 +3896,7 @@ function DesignWorkspace({
             )}
           </div>
           {visibleResult?.isError && (
-            <div className="design-result-note"><CircleAlert size={12} /> FigCraft reported an error. Review Settings or retry the approved task.</div>
+            <div className="design-result-note"><CircleAlert size={12} /> FigCraft error. Retry or check Settings.</div>
           )}
         </section>
 
@@ -3705,107 +3930,16 @@ function DesignWorkspace({
             onCreateDesignFromConversation={onCreateDesignFromConversation}
             onAuthorizeDesignTask={onAuthorizeDesignTask}
             onRunDesignTask={onRunDesignTask}
+            onShowDesignPreview={onShowDesignPreview}
             onRetryDesignTask={onRetryDesignTask}
             onResumeDesignQueue={onResumeDesignQueue}
             onOpenSettings={onOpenSettings}
+            onConnectFigcraft={onConnectFigcraft}
           />
         </div>
       </div>
     </div>
   );
-}
-
-function chooseDesignTool(tools: FigCraftMcpTool[]): FigCraftMcpTool | null {
-  const designTerms = ["design", "mockup", "prototype", "wireframe", "frame", "screen", "component", "visual", "layout"];
-  const actionTerms = ["create", "generate", "render", "build", "apply", "update", "add", "draw", "make"];
-  const readOnlyPrefixes = ["get", "read", "list", "search", "inspect", "fetch", "export", "find", "query", "load", "view", "show"];
-  const scored = tools.map((tool) => {
-    const nameTokens = tool.name.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-    const description = (tool.description ?? "").toLowerCase();
-    const hasReadOnlyPrefix = nameTokens.length > 0 && readOnlyPrefixes.includes(nameTokens[0]);
-    const hasDesignContext = designTerms.some((term) => nameTokens.includes(term) || description.includes(term));
-    const hasDescriptionAction = actionTerms.some((term) => description.includes(term));
-    const hasNamedAction = actionTerms.some((term) => nameTokens.includes(term))
-      || (["design", "prototype", "wireframe"].includes(nameTokens[0]) && hasDescriptionAction);
-    const score = hasReadOnlyPrefix || !hasDesignContext || !hasNamedAction
-      ? 0
-      : designTerms.reduce((total, term) => total + (nameTokens.includes(term) ? 3 : description.includes(term) ? 1 : 0), 0)
-        + actionTerms.reduce((total, term) => total + (nameTokens.includes(term) ? 3 : 0), 0);
-    return { tool, score };
-  }).filter((entry) => entry.score > 0).sort((left, right) => right.score - left.score);
-  if (!scored.length || (scored.length > 1 && scored[0].score === scored[1].score)) return null;
-  return scored[0].tool;
-}
-
-function buildDesignToolArguments(
-  tool: FigCraftMcpTool,
-  designPrompt: string,
-  project: Project,
-): Record<string, unknown> | null {
-  const schema = tool.inputSchema;
-  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return null;
-  const rawProperties = schema.properties;
-  const properties = rawProperties && typeof rawProperties === "object" && !Array.isArray(rawProperties)
-    ? rawProperties as Record<string, unknown>
-    : {};
-  const required = Array.isArray(schema.required) ? schema.required : [];
-  const output: Record<string, unknown> = {};
-  let includesDesignContext = false;
-
-  for (const rawName of required) {
-    if (typeof rawName !== "string") return null;
-    const name = rawName.toLowerCase();
-    const rawField = properties[rawName];
-    if (!rawField || typeof rawField !== "object" || Array.isArray(rawField)) return null;
-    const field = rawField as Record<string, unknown>;
-    const values = Array.isArray(field.enum) ? field.enum.filter((value) => typeof value === "string") as string[] : [];
-    if (values.length) {
-      const preferred = name.includes("viewport") || name.includes("device")
-        ? values.find((value) => /desktop/i.test(value))
-        : name.includes("mode") || name.includes("action")
-          ? values.find((value) => /design|create|generate/i.test(value))
-          : name.includes("format") || name.includes("output")
-            ? values.find((value) => /image|svg|png|json/i.test(value))
-            : typeof field.default === "string" && values.includes(field.default)
-              ? field.default
-              : undefined;
-      if (!preferred) return null;
-      output[rawName] = preferred;
-      continue;
-    }
-
-    if (field.type === "string") {
-      if (/prompt|brief|instruction|request|design|spec|content|idea|description|message|input/.test(name)) {
-        output[rawName] = designPrompt;
-        includesDesignContext = true;
-      } else if (/project.?id/.test(name)) {
-        output[rawName] = project.id;
-      } else if (/project.?name/.test(name)) {
-        output[rawName] = project.name;
-      } else if (/^(name|title)$/.test(name)) {
-        output[rawName] = "Design · " + project.name;
-      } else if (/^(mode|device|viewport)$/.test(name)) {
-        output[rawName] = name === "mode" ? "design" : "desktop";
-      } else if (typeof field.default === "string") {
-        output[rawName] = field.default;
-      } else {
-        return null;
-      }
-    } else if (field.type === "number" || field.type === "integer") {
-      if (name.includes("width")) output[rawName] = 1440;
-      else if (name.includes("height")) output[rawName] = 900;
-      else if (typeof field.default === "number") output[rawName] = field.default;
-      else return null;
-    } else if (field.type === "boolean") {
-      output[rawName] = typeof field.default === "boolean" ? field.default : false;
-    } else if (Array.isArray(field.default) || (field.default && typeof field.default === "object")) {
-      output[rawName] = field.default;
-    } else {
-      return null;
-    }
-  }
-
-  return includesDesignContext ? output : null;
 }
 
 function defaultFigCraftArguments(schema?: Record<string, unknown>) {
@@ -3891,7 +4025,7 @@ function WelcomeScreen({ onOpenProject, busy }: { onOpenProject: () => void; bus
         <div className="welcome-mark">R</div>
         <div className="eyebrow"><Sparkles size={12} /> PERSONAL AGENT WORKSPACE</div>
         <h1>A calmer place to build with agents.</h1>
-        <p>Open a local project to combine a familiar IDE, a persistent prompt queue, Markdown memory, and design work with FigCraft.</p>
+        <p>Open a project to start.</p>
         <button className="primary-button welcome-button" onClick={onOpenProject} disabled={busy}>
           <FolderOpen size={15} />
           Open a project folder
@@ -3924,6 +4058,12 @@ function SettingsDialog({
   onRefresh,
   onSaveRoots,
   onRunFigcraftTool,
+  zoomPercent,
+  canZoomIn,
+  canZoomOut,
+  onZoomIn,
+  onZoomOut,
+  onResetZoom,
   onClose,
 }: {
   project: Project | null;
@@ -3944,6 +4084,12 @@ function SettingsDialog({
     toolName: string,
     argumentsObject: Record<string, unknown>,
   ) => Promise<FigCraftToolResult | null>;
+  zoomPercent: number;
+  canZoomIn: boolean;
+  canZoomOut: boolean;
+  onZoomIn: () => void;
+  onZoomOut: () => void;
+  onResetZoom: () => void;
   onClose: () => void;
 }) {
   const [readRoot, setReadRoot] = useState(figcraftRoots?.readRoot ?? "");
@@ -3952,15 +4098,20 @@ function SettingsDialog({
   const [selectedToolName, setSelectedToolName] = useState("");
   const [toolArgumentsText, setToolArgumentsText] = useState("{}");
   const [toolArgumentsError, setToolArgumentsError] = useState<string | null>(null);
-  const approvedTasks = queue.filter(
+  const [pendingToolCall, setPendingToolCall] = useState<{ taskId: string; toolName: string; args: Record<string, unknown> } | null>(null);
+  const designTasks = queue.filter(
     (item) => item.projectId === project?.id
       && item.kind === "design"
-      && (item.status === "approved" || item.status === "running")
-      && Boolean(item.approvedAt),
+      && item.status !== "cancelled"
+      && item.status !== "paused",
   );
   const availableTools = figcraftTools?.tools ?? [];
-  const activeTask = approvedTasks.find((item) => item.id === approvedTaskId) ?? approvedTasks[0];
+  const activeTask = designTasks.find((item) => item.id === approvedTaskId) ?? designTasks[0];
   const activeTool = availableTools.find((tool) => tool.name === selectedToolName) ?? availableTools[0];
+
+  useEffect(() => {
+    setPendingToolCall(null);
+  }, [activeTask?.id, activeTool?.name, toolArgumentsText]);
 
   useEffect(() => {
     setReadRoot(figcraftRoots?.readRoot ?? "");
@@ -3988,7 +4139,14 @@ function SettingsDialog({
       return;
     }
     setToolArgumentsError(null);
-    void onRunFigcraftTool(activeTask.id, activeTool.name, parsed as Record<string, unknown>);
+    setPendingToolCall({ taskId: activeTask.id, toolName: activeTool.name, args: parsed as Record<string, unknown> });
+  };
+
+  const approvePendingToolCall = () => {
+    if (!pendingToolCall) return;
+    const call = pendingToolCall;
+    setPendingToolCall(null);
+    void onRunFigcraftTool(call.taskId, call.toolName, call.args);
   };
 
   return (
@@ -4002,6 +4160,23 @@ function SettingsDialog({
           <button className="icon-button subtle" aria-label="Close settings" onClick={onClose}><X size={16} /></button>
         </header>
         <div className="settings-scroll">
+          <section className="settings-section" aria-labelledby="view-settings-title">
+            <div className="settings-section-heading">
+              <div><ZoomIn size={15} /><h3 id="view-settings-title">View / Zoom</h3></div>
+            </div>
+            <p>Scales text, the editor, and the terminal. Saved on this device.</p>
+            <div className="settings-zoom-row">
+              <span>Interface zoom (Ctrl+= / Ctrl+- / Ctrl+0)</span>
+              <ZoomControl
+                percent={zoomPercent}
+                canZoomIn={canZoomIn}
+                canZoomOut={canZoomOut}
+                onZoomIn={onZoomIn}
+                onZoomOut={onZoomOut}
+                onReset={onResetZoom}
+              />
+            </div>
+          </section>
           <section className="settings-section figcraft-settings-section" aria-labelledby="figcraft-settings-title">
             <div className="settings-section-heading">
               <div><KeyRound size={15} /><h3 id="figcraft-settings-title">FigCraft connection</h3></div>
@@ -4009,7 +4184,7 @@ function SettingsDialog({
                 <span className="status-led" /> {figcraft ? figcraftStatusLabel(figcraft) : "Unknown"}
               </span>
             </div>
-            <p>FigCraft runs locally. Relay only sends a design task after you approve it, and project access remains limited to these roots.</p>
+            <p>Runs locally. Only approved tasks are sent.</p>
             <label className="config-field">
               CLI executable
               <span className="config-path-input">
@@ -4051,13 +4226,13 @@ function SettingsDialog({
               <span><Code2 size={15} /><strong>Advanced MCP tools</strong></span>
               <small>{availableTools.length ? availableTools.length + " tools available" : "No connected tools"}</small>
             </summary>
-            <p>Use this fallback when Relay cannot safely choose a design action from a task. The approved task and Rust project-root checks still apply.</p>
+            <p>Pick a tool by hand if Relay can't choose one.</p>
             {availableTools.length ? (
               <div className="advanced-tool-form">
                 <label className="config-field">
-                  Approved design task
-                  <select value={activeTask?.id ?? ""} onChange={(event) => setApprovedTaskId(event.target.value)} disabled={busy || !approvedTasks.length}>
-                    {approvedTasks.length ? approvedTasks.map((item) => <option key={item.id} value={item.id}>{item.title}</option>) : <option value="">Approve a design task first</option>}
+                  Design task
+                  <select value={activeTask?.id ?? ""} onChange={(event) => setApprovedTaskId(event.target.value)} disabled={busy || !designTasks.length}>
+                    {designTasks.length ? designTasks.map((item) => <option key={item.id} value={item.id}>{item.title}</option>) : <option value="">Create a design task first</option>}
                   </select>
                 </label>
                 <label className="config-field">
@@ -4072,10 +4247,23 @@ function SettingsDialog({
                   <textarea className="figcraft-arguments" value={toolArgumentsText} onChange={(event) => setToolArgumentsText(event.target.value)} spellCheck={false} disabled={busy || !activeTool} />
                 </label>
                 {toolArgumentsError && <span className="figcraft-tool-error">{toolArgumentsError}</span>}
-                <button className="secondary-button" onClick={runAdvancedTool} disabled={busy || !figcraft?.connected || !activeTask || !activeTool}>
-                  <Play size={12} /> Run approved action
-                </button>
-                <small>Each call needs an approved design task. FigCraft can write only under this project's saved root.</small>
+                {pendingToolCall ? (
+                  <div className="figcraft-tools">
+                    <strong>Approve {pendingToolCall.toolName} once?</strong>
+                    <span>{JSON.stringify(pendingToolCall.args)}</span>
+                    <div className="figcraft-connect-row">
+                      <button className="primary-button" onClick={approvePendingToolCall} disabled={busy || !figcraft?.connected}>
+                        <Check size={12} /> Approve and run
+                      </button>
+                      <button className="secondary-button" onClick={() => setPendingToolCall(null)} disabled={busy}>Cancel</button>
+                    </div>
+                  </div>
+                ) : (
+                  <button className="secondary-button" onClick={runAdvancedTool} disabled={busy || !figcraft?.connected || !activeTask || !activeTool}>
+                    <Play size={12} /> Review action
+                  </button>
+                )}
+                <small>Each approval covers this tool and these arguments once, for 15 minutes. Writes stay in the design folder.</small>
               </div>
             ) : (
               <div className="config-hint">Connect FigCraft to list its tools.</div>
@@ -4137,7 +4325,7 @@ function MemoryDialog({
         />
         <div className="memory-context-preview">
           <div><ShieldCheck size={13} /><strong>Context control</strong></div>
-          <p>This file can be included in prompts for the selected project. Review its contents before running an agent.</p>
+          <p>Included in prompts for this project.</p>
         </div>
         <footer className="dialog-footer">
           <button className="secondary-button" onClick={onClose}>Cancel</button>

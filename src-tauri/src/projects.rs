@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::models::{FileEntry, GitChange, GitStatus, Project, SearchMatch, SearchResult};
 use crate::security::{
     canonicalize_selected_root, contains_high_confidence_secret, is_link_or_reparse_point,
-    is_hidden_directory_name, reject_sensitive_project_file, replace_file_atomically, resolve_project_path,
+    is_hidden_directory_name, is_output_directory_name, reject_sensitive_project_file, replace_file_atomically, resolve_project_path,
     should_hide_relative_path, verify_registered_root, MAX_TEXT_FILE_BYTES,
 };
 use crate::state::AppState;
@@ -166,6 +166,31 @@ pub fn read_project_tree(
     Ok(entries)
 }
 
+/// `build`, `dist`, and `target` are hidden only when git ignores them. Without
+/// a git answer (not a repository, git missing) they stay hidden as before.
+fn output_directory_is_hidden(root: &Path, relative: &Path) -> bool {
+    let Some(name) = relative.file_name() else {
+        return false;
+    };
+    if !is_output_directory_name(&name.to_string_lossy()) {
+        return false;
+    }
+    let mut git_path = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    git_path.push('/');
+    let status = git_command_for_project(root)
+        .args(["check-ignore", "-q", "--", &git_path])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    // check-ignore exits 1 only when the path is definitely not ignored.
+    !matches!(status.map(|status| status.code()), Ok(Some(1)))
+}
+
 fn collect_tree(
     root: &Path,
     current: &Path,
@@ -200,6 +225,7 @@ fn collect_tree(
         let is_directory = metadata.is_dir();
         if should_hide_relative_path(relative)
             || (is_directory && is_hidden_directory_name(&entry.file_name().to_string_lossy()))
+            || (is_directory && output_directory_is_hidden(root, relative))
         {
             continue;
         }
@@ -614,6 +640,9 @@ fn search_tree(
             continue;
         }
         if metadata.is_dir() {
+            if output_directory_is_hidden(root, relative) {
+                continue;
+            }
             search_tree(
                 root,
                 &path,
@@ -1320,5 +1349,31 @@ mod tests {
         assert!(paths.contains(&"src/main.rs"));
         assert!(!paths.iter().any(|path| path.starts_with(".git")));
         assert!(!paths.contains(&".env"));
+    }
+
+    #[test]
+    fn output_folders_hide_only_when_git_ignores_them() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .expect("canonicalize temp dir")
+            .join(format!("relay-output-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("build")).expect("create ignored output");
+        fs::create_dir_all(root.join("src/build")).expect("create source build folder");
+        fs::write(root.join(".gitignore"), "/build/\n").expect("write gitignore");
+        fs::write(root.join("build/out.js"), "generated").expect("write output");
+        fs::write(root.join("src/build/index.ts"), "export {}\n").expect("write source");
+        let initialized = git_command_for_project(&root)
+            .args(["init", "-q"])
+            .status()
+            .is_ok_and(|status| status.success());
+        let mut entries = Vec::new();
+        let result = collect_tree(&root, &root, 1, 4, &mut entries);
+        let _ = fs::remove_dir_all(&root);
+        if !initialized {
+            return;
+        }
+        result.expect("collect project tree");
+        let paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert!(paths.contains(&"src/build/index.ts"));
+        assert!(!paths.iter().any(|path| path.starts_with("build")));
     }
 }

@@ -11,15 +11,16 @@ const HIDDEN_DIRECTORY_NAMES: &[&str] = &[
     ".svn",
     ".relay",
     "node_modules",
-    "target",
-    "dist",
-    "build",
     ".next",
     ".nuxt",
     ".venv",
     "venv",
     "__pycache__",
 ];
+
+/// Usually generated output, but also legitimate source folder names
+/// (`src/build`, `docs/dist`). Callers decide with git's ignore rules.
+const OUTPUT_DIRECTORY_NAMES: &[&str] = &["target", "dist", "build"];
 
 pub fn is_link_or_reparse_point(path: &Path) -> Result<bool, String> {
     let metadata = fs::symlink_metadata(path)
@@ -179,11 +180,17 @@ pub fn is_hidden_directory_name(name: &str) -> bool {
     HIDDEN_DIRECTORY_NAMES.contains(&name.to_lowercase().as_str())
 }
 
+pub fn is_output_directory_name(name: &str) -> bool {
+    OUTPUT_DIRECTORY_NAMES.contains(&name.to_lowercase().as_str())
+}
+
 pub fn is_excluded_root(relative: &Path) -> bool {
     relative.components().any(|component| match component {
         Component::Normal(value) => {
             let value = value.to_string_lossy().to_lowercase();
-            HIDDEN_DIRECTORY_NAMES.contains(&value.as_str()) || is_sensitive_name(&value)
+            HIDDEN_DIRECTORY_NAMES.contains(&value.as_str())
+                || OUTPUT_DIRECTORY_NAMES.contains(&value.as_str())
+                || is_sensitive_name(&value)
         }
         _ => true,
     })
@@ -191,10 +198,17 @@ pub fn is_excluded_root(relative: &Path) -> bool {
 
 pub fn is_sensitive_name(name: &str) -> bool {
     let name = name.to_lowercase();
+    // Names that only mention "secret"/"credential" are protected when they look
+    // like data or config files, not when they are source code (SecretsPanel.tsx).
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension).unwrap_or("");
+    let data_like = matches!(
+        extension,
+        "" | "json" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "txt" | "env"
+            | "properties" | "xml" | "csv" | "kdbx" | "db" | "sqlite" | "enc"
+    );
     name == ".env"
         || name.starts_with(".env.")
-        || name.contains("credential")
-        || name.contains("secret")
+        || (data_like && (name.contains("credential") || name.contains("secret")))
         || name == "id_rsa"
         || name == "id_ed25519"
         || name.ends_with(".pem")
@@ -203,6 +217,108 @@ pub fn is_sensitive_name(name: &str) -> bool {
         || name.ends_with(".key")
         || name == "token"
         || name == "tokens.json"
+}
+
+/// True when a provider tool-call payload names a hidden or sensitive project
+/// path (for example `.env` or `.git/config`). Only path-like keys are checked,
+/// so ordinary prompt text is never mistaken for a path.
+pub fn value_touches_sensitive_path(value: &serde_json::Value) -> bool {
+    fn path_is_sensitive(text: &str) -> bool {
+        let text = text.strip_prefix("file://").unwrap_or(text);
+        let components: Vec<String> = text
+            .split(|character| character == '/' || character == '\\')
+            .filter(|part| !part.is_empty() && *part != "." && *part != "..")
+            .map(|part| part.to_lowercase())
+            .collect();
+        let Some((last, parents)) = components.split_last() else {
+            return false;
+        };
+        parents.iter().any(|part| is_hidden_directory_name(part))
+            || is_hidden_directory_name(last)
+            || is_sensitive_name(last)
+    }
+    fn walk(value: &serde_json::Value, in_path_key: bool) -> bool {
+        match value {
+            serde_json::Value::String(text) => in_path_key && path_is_sensitive(text),
+            serde_json::Value::Array(items) => items.iter().any(|item| walk(item, in_path_key)),
+            serde_json::Value::Object(map) => map.iter().any(|(key, item)| {
+                let key = key.to_lowercase();
+                let path_like = matches!(
+                    key.as_str(),
+                    "path" | "paths" | "file" | "files" | "filepath" | "file_path"
+                        | "filename" | "uri" | "locations" | "target" | "source" | "destination"
+                );
+                walk(item, in_path_key || path_like)
+            }),
+            _ => false,
+        }
+    }
+    walk(value, false)
+}
+
+/// True when a read or search can be approved without asking: every path it
+/// names stays inside the project. A read that names no path is not approved.
+pub fn read_stays_in_project(value: &serde_json::Value, root: &Path, is_search: bool) -> bool {
+    fn walk<'a>(value: &'a serde_json::Value, key: &str, found: &mut Vec<(bool, &'a str)>) {
+        match value {
+            serde_json::Value::String(text) => match key {
+                "path" | "paths" | "file" | "files" | "filepath" | "file_path" | "filename"
+                | "absolute_path" | "notebook_path" | "directory" | "dir" | "cwd" | "uri"
+                | "locations" | "target" | "source" | "destination" => found.push((true, text)),
+                // Search patterns are only checked for escaping the project.
+                "pattern" | "glob" => found.push((false, text)),
+                _ => {}
+            },
+            serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, key, found)),
+            serde_json::Value::Object(map) => map
+                .iter()
+                .for_each(|(name, item)| walk(item, &name.to_lowercase(), found)),
+            _ => {}
+        }
+    }
+    fn normalized(path: &str) -> String {
+        let path = path.replace('\\', "/");
+        let path = path.strip_prefix("//?/").unwrap_or(&path);
+        path.trim_end_matches('/').to_lowercase()
+    }
+    fn inside(text: &str, root: &Path) -> bool {
+        let text = text.strip_prefix("file:///").filter(|rest| rest.contains(':')).unwrap_or(text);
+        let text = text.strip_prefix("file://").unwrap_or(text);
+        let unified = text.replace('\\', "/");
+        if unified.starts_with('~') || unified.split('/').any(|part| part == "..") {
+            return false;
+        }
+        let rooted = unified.starts_with('/') || unified.as_bytes().get(1) == Some(&b':');
+        let full = if rooted { PathBuf::from(text) } else { root.join(text) };
+        // Follow links so a junction inside the project cannot lead outside it.
+        let (full, base) = match (full.canonicalize(), root.canonicalize()) {
+            (Ok(full), Ok(base)) => (full, base),
+            _ => (full, root.to_path_buf()),
+        };
+        let full = normalized(&full.to_string_lossy());
+        let base = normalized(&base.to_string_lossy());
+        full == base || full.starts_with(&format!("{base}/"))
+    }
+
+    let mut found = Vec::new();
+    walk(value, "", &mut found);
+    let names_a_path = found.iter().any(|(is_path, _)| *is_path);
+    (is_search || names_a_path) && found.iter().all(|(_, text)| inside(text, root))
+}
+
+/// AWS access key IDs (`AKIA` + 16 upper-case letters/digits) and Google API
+/// keys (`AIza` + 35 URL-safe characters). Matching the real shape, case
+/// sensitively, avoids flagging ordinary words such as "Nakia".
+fn contains_cloud_key_shape(content: &str) -> bool {
+    fn has_shape(content: &str, prefix: &str, length: usize, allowed: fn(char) -> bool) -> bool {
+        content.match_indices(prefix).any(|(index, _)| {
+            let rest = &content[index + prefix.len()..];
+            let body: Vec<char> = rest.chars().take(length).collect();
+            body.len() == length && body.iter().all(|character| allowed(*character))
+        })
+    }
+    has_shape(content, "AKIA", 16, |c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        || has_shape(content, "AIza", 35, |c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 pub fn contains_high_confidence_secret(content: &str) -> bool {
@@ -219,12 +335,13 @@ pub fn contains_high_confidence_secret(content: &str) -> bool {
         "sk-live-",
         "sk_live_",
         "rk_live_",
-        "akia",
-        "aiza",
         "xoxb-",
         "xoxb_",
     ];
     if token_markers.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+    if contains_cloud_key_shape(content) {
         return true;
     }
 
@@ -352,6 +469,15 @@ mod tests {
     }
 
     #[test]
+    fn output_folder_names_are_not_blanket_hidden() {
+        assert!(!should_hide_relative_path(Path::new("src/build/index.ts")));
+        assert!(!should_hide_relative_path(Path::new("dist/app.js")));
+        assert!(is_output_directory_name("Target"));
+        assert!(should_hide_relative_path(Path::new("web/node_modules/x.js")));
+        assert!(is_excluded_root(Path::new("build")));
+    }
+
+    #[test]
     fn project_path_resolution_rejects_traversal_and_accepts_scoped_files() {
         let project = TempProject::new();
         fs::create_dir(project.0.join("src")).expect("create source folder");
@@ -372,6 +498,32 @@ mod tests {
     }
 
     #[test]
+    fn secret_scanner_matches_real_key_shapes_only() {
+        assert!(contains_high_confidence_secret("id = AKIAABCDEFGHIJKLMNOP"));
+        assert!(contains_high_confidence_secret("k = AIzaSyA1234567890abcdefghijklmnopqrstuv"));
+        assert!(!contains_high_confidence_secret("Nakia and Malaikia met Aizawa"));
+    }
+
+    #[test]
+    fn source_files_named_after_secrets_are_not_hidden() {
+        assert!(is_sensitive_name("secrets.json"));
+        assert!(is_sensitive_name("credentials"));
+        assert!(!is_sensitive_name("SecretsPanel.tsx"));
+        assert!(!is_sensitive_name("credential_form.rs"));
+        assert!(is_sensitive_name("server.key"));
+    }
+
+    #[test]
+    fn provider_payloads_naming_secret_paths_are_detected() {
+        use serde_json::json;
+        assert!(value_touches_sensitive_path(&json!({"rawInput": {"path": "C:\\proj\\.env"}})));
+        assert!(value_touches_sensitive_path(&json!({"locations": [{"path": "/p/.git/config"}]})));
+        assert!(value_touches_sensitive_path(&json!({"file_path": "keys/server.pem"})));
+        assert!(!value_touches_sensitive_path(&json!({"rawInput": {"path": "src/App.tsx"}})));
+        assert!(!value_touches_sensitive_path(&json!({"rawInput": {"command": "echo .env"}})));
+    }
+
+    #[test]
     fn atomic_replacement_replaces_existing_project_file() {
         let project = TempProject::new();
         let source = project.0.join(".relay-save.tmp");
@@ -381,5 +533,25 @@ mod tests {
         replace_file_atomically(&source, &destination).expect("atomically replace file");
         assert_eq!(fs::read_to_string(destination).expect("read replaced file"), "new contents");
         assert!(!source.exists());
+    }
+}
+
+#[cfg(test)]
+mod read_scope_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_reads_inside_the_project_are_auto_approved() {
+        let root = Path::new("C:/proj");
+        let read = |value: serde_json::Value| read_stays_in_project(&value, root, false);
+        assert!(read(json!({"rawInput": {"file_path": "src/main.rs"}})));
+        assert!(read(json!({"locations": [{"path": "C:\\proj\\src\\a.ts"}]})));
+        assert!(!read(json!({"rawInput": {"file_path": "C:/Users/me/.npmrc"}})));
+        assert!(!read(json!({"rawInput": {"file_path": "../secrets.txt"}})));
+        assert!(!read(json!({"rawInput": {"file_path": "C:/proj-other/a.ts"}})));
+        assert!(!read(json!({"rawInput": {}})));
+        assert!(read_stays_in_project(&json!({"rawInput": {"pattern": "fn main"}}), root, true));
+        assert!(!read_stays_in_project(&json!({"rawInput": {"pattern": "C:/Users/**"}}), root, true));
     }
 }
