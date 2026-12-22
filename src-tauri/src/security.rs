@@ -256,6 +256,56 @@ pub fn value_touches_sensitive_path(value: &serde_json::Value) -> bool {
     walk(value, false)
 }
 
+/// True when a read or search can be approved without asking: every path it
+/// names stays inside the project. A read that names no path is not approved.
+pub fn read_stays_in_project(value: &serde_json::Value, root: &Path, is_search: bool) -> bool {
+    fn walk<'a>(value: &'a serde_json::Value, key: &str, found: &mut Vec<(bool, &'a str)>) {
+        match value {
+            serde_json::Value::String(text) => match key {
+                "path" | "paths" | "file" | "files" | "filepath" | "file_path" | "filename"
+                | "absolute_path" | "notebook_path" | "directory" | "dir" | "cwd" | "uri"
+                | "locations" | "target" | "source" | "destination" => found.push((true, text)),
+                // Search patterns are only checked for escaping the project.
+                "pattern" | "glob" => found.push((false, text)),
+                _ => {}
+            },
+            serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, key, found)),
+            serde_json::Value::Object(map) => map
+                .iter()
+                .for_each(|(name, item)| walk(item, &name.to_lowercase(), found)),
+            _ => {}
+        }
+    }
+    fn normalized(path: &str) -> String {
+        let path = path.replace('\\', "/");
+        let path = path.strip_prefix("//?/").unwrap_or(&path);
+        path.trim_end_matches('/').to_lowercase()
+    }
+    fn inside(text: &str, root: &Path) -> bool {
+        let text = text.strip_prefix("file:///").filter(|rest| rest.contains(':')).unwrap_or(text);
+        let text = text.strip_prefix("file://").unwrap_or(text);
+        let unified = text.replace('\\', "/");
+        if unified.starts_with('~') || unified.split('/').any(|part| part == "..") {
+            return false;
+        }
+        let rooted = unified.starts_with('/') || unified.as_bytes().get(1) == Some(&b':');
+        let full = if rooted { PathBuf::from(text) } else { root.join(text) };
+        // Follow links so a junction inside the project cannot lead outside it.
+        let (full, base) = match (full.canonicalize(), root.canonicalize()) {
+            (Ok(full), Ok(base)) => (full, base),
+            _ => (full, root.to_path_buf()),
+        };
+        let full = normalized(&full.to_string_lossy());
+        let base = normalized(&base.to_string_lossy());
+        full == base || full.starts_with(&format!("{base}/"))
+    }
+
+    let mut found = Vec::new();
+    walk(value, "", &mut found);
+    let names_a_path = found.iter().any(|(is_path, _)| *is_path);
+    (is_search || names_a_path) && found.iter().all(|(_, text)| inside(text, root))
+}
+
 /// AWS access key IDs (`AKIA` + 16 upper-case letters/digits) and Google API
 /// keys (`AIza` + 35 URL-safe characters). Matching the real shape, case
 /// sensitively, avoids flagging ordinary words such as "Nakia".
@@ -483,5 +533,25 @@ mod tests {
         replace_file_atomically(&source, &destination).expect("atomically replace file");
         assert_eq!(fs::read_to_string(destination).expect("read replaced file"), "new contents");
         assert!(!source.exists());
+    }
+}
+
+#[cfg(test)]
+mod read_scope_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_reads_inside_the_project_are_auto_approved() {
+        let root = Path::new("C:/proj");
+        let read = |value: serde_json::Value| read_stays_in_project(&value, root, false);
+        assert!(read(json!({"rawInput": {"file_path": "src/main.rs"}})));
+        assert!(read(json!({"locations": [{"path": "C:\\proj\\src\\a.ts"}]})));
+        assert!(!read(json!({"rawInput": {"file_path": "C:/Users/me/.npmrc"}})));
+        assert!(!read(json!({"rawInput": {"file_path": "../secrets.txt"}})));
+        assert!(!read(json!({"rawInput": {"file_path": "C:/proj-other/a.ts"}})));
+        assert!(!read(json!({"rawInput": {}})));
+        assert!(read_stays_in_project(&json!({"rawInput": {"pattern": "fn main"}}), root, true));
+        assert!(!read_stays_in_project(&json!({"rawInput": {"pattern": "C:/Users/**"}}), root, true));
     }
 }

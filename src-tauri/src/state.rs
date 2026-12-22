@@ -145,6 +145,8 @@ impl AppState {
             )
             .map_err(|error| format!("Could not migrate FigCraft Design tasks: {error}"))?;
 
+        recover_interrupted_runs(&connection)?;
+
         Ok(Self {
             db: Mutex::new(connection),
             data_dir,
@@ -156,5 +158,39 @@ impl AppState {
         self.db
             .lock()
             .map_err(|_| "Relay database lock is unavailable".to_string())
+    }
+}
+
+/// No provider process survives a restart, so a task still marked "running"
+/// was interrupted. "blocked" lets the user retry, edit, or remove it.
+fn recover_interrupted_runs(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute(
+            "UPDATE queue_items SET status = 'blocked', approved_at = NULL, updated_at = ?1 WHERE status = 'running'",
+            [chrono::Utc::now().to_rfc3339()],
+        )
+        .map(|_| ())
+        .map_err(|error| format!("Could not recover interrupted tasks: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_runs_become_blocked() {
+        let db = Connection::open_in_memory().expect("db");
+        db.execute_batch(
+            "CREATE TABLE queue_items (id TEXT, status TEXT, approved_at TEXT, updated_at TEXT);
+             INSERT INTO queue_items VALUES ('a', 'running', 'x', 'x'), ('b', 'queued', NULL, 'x');",
+        )
+        .expect("seed");
+        recover_interrupted_runs(&db).expect("recover");
+        let status = |id: &str| -> String {
+            db.query_row("SELECT status FROM queue_items WHERE id = ?1", [id], |row| row.get(0))
+                .expect("status")
+        };
+        assert_eq!(status("a"), "blocked");
+        assert_eq!(status("b"), "queued");
     }
 }

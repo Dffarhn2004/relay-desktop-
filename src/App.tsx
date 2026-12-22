@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { confirm, open as openDialog } from "@tauri-apps/plugin-dialog";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   Activity,
@@ -115,11 +116,15 @@ const providerLabels: Record<ProviderId, string> = {
 };
 
 const workspaceLabels: Record<WorkspaceMode, string> = {
-  hybrid: "Hybrid",
   chat: "Chat",
-  ide: "IDE",
+  hybrid: "Code",
   design: "Design",
 };
+
+// window.confirm is async inside Tauri, so every confirmation has to be awaited.
+const confirmAction = (message: string) => confirm(message, { title: "Relay", kind: "warning" });
+
+const workspaceModes: WorkspaceMode[] = ["chat", "hybrid", "design"];
 
 const kindLabels: Record<string, string> = {
   implementation: "Implement",
@@ -367,7 +372,8 @@ function App() {
             : items[0] ?? null;
         setActiveProject(restoredProject);
         if (savedSettings) {
-          setWorkspace(savedSettings.workspaceMode);
+          // "ide" was merged into Code; older saved settings may still hold it.
+          setWorkspace((savedSettings.workspaceMode as string) === "ide" ? "hybrid" : savedSettings.workspaceMode);
           setProvider(savedSettings.selectedProvider);
           setAgentMode(savedSettings.agentMode);
           setFigcraftExecutable(savedSettings.figcraftExecutable ?? "");
@@ -591,6 +597,30 @@ function App() {
     };
   }, [activeProject?.id, figcraft?.connected]);
 
+  const unsavedCountRef = useRef(0);
+  unsavedCountRef.current = dirtyTabs.length;
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: UnlistenFn | undefined;
+    getCurrentWindow()
+      .onCloseRequested(async (event) => {
+        const count = unsavedCountRef.current;
+        if (count === 0) return;
+        const discard = await confirmAction(`Close Relay and discard unsaved changes in ${count} file${count === 1 ? "" : "s"}?`);
+        if (!discard) event.preventDefault();
+      })
+      .then((cleanup) => {
+        if (disposed) cleanup();
+        else unlisten = cleanup;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   const openProject = async () => {
     if (projectTransitioningRef.current) return;
     projectTransitioningRef.current = true;
@@ -598,7 +628,7 @@ function App() {
     try {
       const path = await openDialog({ directory: true, multiple: false, title: "Open project folder" });
       if (typeof path !== "string") return;
-      if (dirtyTabs.length > 0 && !window.confirm(`Discard unsaved changes in ${dirtyTabs.length} open file${dirtyTabs.length === 1 ? "" : "s"}?`)) return;
+      if (dirtyTabs.length > 0 && !(await confirmAction(`Discard unsaved changes in ${dirtyTabs.length} open file${dirtyTabs.length === 1 ? "" : "s"}?`))) return;
       projectGeneration.current += 1;
       fileSelectionRequest.current += 1;
       setBusy(true);
@@ -624,12 +654,12 @@ function App() {
     }
   };
 
-  const switchProject = (projectId: string) => {
+  const switchProject = async (projectId: string) => {
     if (projectTransitioningRef.current) return;
     const project = projects.find((item) => item.id === projectId);
     if (project) {
       if (project.id === activeProject?.id) return;
-      if (dirtyTabs.length > 0 && !window.confirm(`Discard unsaved changes in ${dirtyTabs.length} open file${dirtyTabs.length === 1 ? "" : "s"}?`)) return;
+      if (dirtyTabs.length > 0 && !(await confirmAction(`Discard unsaved changes in ${dirtyTabs.length} open file${dirtyTabs.length === 1 ? "" : "s"}?`))) return;
       projectGeneration.current += 1;
       fileSelectionRequest.current += 1;
       setEditorLayoutError(null);
@@ -677,10 +707,10 @@ function App() {
     setSelectedFile(path);
   };
 
-  const closeFile = (path: string) => {
+  const closeFile = async (path: string) => {
     if (!activeProject || editorLayoutReadyProjectId !== activeProject.id) return;
     const fileIsDirty = fileContents[path] !== savedFileContents[path];
-    if (fileIsDirty && !window.confirm("Close this file without saving its changes?")) return;
+    if (fileIsDirty && !(await confirmAction("Close this file without saving its changes?"))) return;
     const currentIndex = openTabs.indexOf(path);
     const nextTabs = openTabs.filter((entry) => entry !== path);
     setOpenTabs(nextTabs);
@@ -745,7 +775,7 @@ function App() {
     const confirmation = unsavedCount
       ? "Move “" + name + "” and discard unsaved changes in " + unsavedCount + " open file" + (unsavedCount === 1 ? "" : "s") + " to the Windows Recycle Bin?"
       : "Move “" + name + "” to the Windows Recycle Bin?";
-    if (!window.confirm(confirmation)) return false;
+    if (!(await confirmAction(confirmation))) return false;
     const projectId = activeProject.id;
     const currentGeneration = projectGeneration.current;
     fileSelectionRequest.current += 1;
@@ -1548,10 +1578,9 @@ function App() {
   }, []);
 
   const paletteCommands: PaletteCommand[] = [
-    { label: "Switch to Hybrid", detail: "Show editor, chat, and prompt queue", shortcut: "Alt+1", run: () => setWorkspace("hybrid") },
-    { label: "Switch to Chat", detail: "Focus on the agent conversation", shortcut: "Alt+2", run: () => setWorkspace("chat") },
-    { label: "Switch to IDE", detail: "Show the traditional editor workspace", shortcut: "Alt+3", run: () => setWorkspace("ide") },
-    { label: "Switch to Design", detail: "Open the FigCraft design workspace", shortcut: "Alt+4", run: () => setWorkspace("design") },
+    { label: "Switch to Chat", detail: "Agent conversation only", shortcut: "Alt+1", run: () => setWorkspace("chat") },
+    { label: "Switch to Code", detail: "Editor, chat, and queue", shortcut: "Alt+2", run: () => setWorkspace("hybrid") },
+    { label: "Switch to Design", detail: "FigCraft design", shortcut: "Alt+3", run: () => setWorkspace("design") },
     { label: "Toggle terminal", detail: "Show or hide the integrated terminal", shortcut: "Ctrl+`", run: () => setTerminalOpen((open) => !open) },
     { label: "Zoom in", detail: "Make text and the interface larger (" + uiZoomPercent + "%)", shortcut: "Ctrl+=", dismiss: false, run: zoomIn },
     { label: "Zoom out", detail: "Make text and the interface smaller (" + uiZoomPercent + "%)", shortcut: "Ctrl+-", dismiss: false, run: zoomOut },
@@ -1609,9 +1638,9 @@ function App() {
         setTerminalOpen((open) => !open);
         return;
       }
-      if (event.altKey && !event.ctrlKey && /^[1-4]$/.test(event.key)) {
+      if (event.altKey && !event.ctrlKey && /^[1-3]$/.test(event.key)) {
         event.preventDefault();
-        setWorkspace((["hybrid", "chat", "ide", "design"] as WorkspaceMode[])[Number(event.key) - 1]);
+        setWorkspace(workspaceModes[Number(event.key) - 1]);
         return;
       }
       if (event.ctrlKey && key === "s" && target?.closest(".editor-pane") && !target.closest(".terminal-panel")) {
@@ -1669,7 +1698,7 @@ function App() {
           setNotice("Stop the active task before removing it from the queue.");
           return;
         }
-        if (window.confirm("Remove “" + item.title + "” from the prompt queue?")) void deleteQueueItem(item);
+        void confirmAction("Remove “" + item.title + "” from the prompt queue?").then((ok) => { if (ok) void deleteQueueItem(item); });
       }
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -1813,7 +1842,7 @@ function App() {
             <span className="titlebar-location">{activeProject?.name ?? "No project open"}</span>
           </div>
           <div className="workspace-tabs" role="tablist" aria-label="Workspace layout">
-            {(["hybrid", "chat", "ide", "design"] as WorkspaceMode[]).map((mode, index) => (
+            {workspaceModes.map((mode, index) => (
               <button
                 role="tab"
                 aria-selected={workspace === mode}
@@ -1824,7 +1853,6 @@ function App() {
               >
                 {mode === "hybrid" && <RelayIcon name="hybrid" size={16} active={workspace === mode} />}
                 {mode === "chat" && <RelayIcon name="chat" size={16} active={workspace === mode} />}
-                {mode === "ide" && <RelayIcon name="ide" size={16} active={workspace === mode} />}
                 {mode === "design" && <RelayIcon name="design" size={16} active={workspace === mode} />}
                 {workspaceLabels[mode]}
               </button>
@@ -1909,7 +1937,7 @@ function App() {
             onConnectFigcraft={() => void connectFigcraftForDesign()}
           />
         ) : (
-          <div className={"workbench " + (workspace === "chat" ? "chat-only" : workspace === "ide" ? "ide-only" : "hybrid-layout")}>
+          <div className={"workbench " + (workspace === "chat" ? "chat-only" : "hybrid-layout")}>
             {workspace !== "chat" && (
               <div className="editor-column">
                 <EditorPane
@@ -1941,31 +1969,29 @@ function App() {
                 />
               </div>
             )}
-            {workspace !== "ide" && (
-              <ChatWorkspace
-                project={activeProject}
-                provider={provider}
-                providers={providers}
-                agentMode={agentMode}
-                runSession={selectedQueueItem ? runSessions[selectedQueueItem.id] ?? null : null}
-                userPrompt={selectedQueueItem?.prompt ?? null}
-                activeRunId={activeRunId}
-                startingRunItemId={startingRunItemId}
-                respondingPermissionIds={respondingPermissionIds}
-                resolvedPermissionIds={resolvedPermissionIds}
-                prompt={prompt}
-                busy={busy}
-                onProviderChange={setProvider}
-                onModeChange={setAgentMode}
-                onPromptChange={setPrompt}
-                onStack={stackImplementation}
-                onSendNow={sendPromptNow}
-                onStackWithReviews={stackReviews}
-                providerReady={providerReady}
-                onPermissionChoice={answerAgentPermission}
-                onCancelRun={cancelAgentRun}
-              />
-            )}
+            <ChatWorkspace
+              project={activeProject}
+              provider={provider}
+              providers={providers}
+              agentMode={agentMode}
+              runSession={selectedQueueItem ? runSessions[selectedQueueItem.id] ?? null : null}
+              userPrompt={selectedQueueItem?.prompt ?? null}
+              activeRunId={activeRunId}
+              startingRunItemId={startingRunItemId}
+              respondingPermissionIds={respondingPermissionIds}
+              resolvedPermissionIds={resolvedPermissionIds}
+              prompt={prompt}
+              busy={busy}
+              onProviderChange={setProvider}
+              onModeChange={setAgentMode}
+              onPromptChange={setPrompt}
+              onStack={stackImplementation}
+              onSendNow={sendPromptNow}
+              onStackWithReviews={stackReviews}
+              providerReady={providerReady}
+              onPermissionChoice={answerAgentPermission}
+              onCancelRun={cancelAgentRun}
+            />
             {queuePanelOpen ? (
               <QueuePanel
                 items={queue}
@@ -2160,10 +2186,9 @@ function CommandPalette({
   const shortcuts = [
     { keys: "Ctrl+P", label: "Quick open a project file" },
     { keys: "Ctrl+Shift+P", label: "Open the command palette" },
-    { keys: "Alt+1", label: "Switch to Hybrid workspace" },
-    { keys: "Alt+2", label: "Switch to Chat workspace" },
-    { keys: "Alt+3", label: "Switch to IDE workspace" },
-    { keys: "Alt+4", label: "Switch to Design workspace" },
+    { keys: "Alt+1", label: "Switch to Chat" },
+    { keys: "Alt+2", label: "Switch to Code" },
+    { keys: "Alt+3", label: "Switch to Design" },
     { keys: "Ctrl+`", label: "Toggle the integrated terminal" },
     { keys: "Ctrl+= / Ctrl++", label: "Zoom in (larger text and interface)" },
     { keys: "Ctrl+-", label: "Zoom out (smaller text and interface)" },

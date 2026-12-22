@@ -27,7 +27,7 @@ use crate::conversations::{begin_turn, save_assistant_turn};
 use crate::figcraft_mcp::{design_agent_figcraft, DesignAgentFigcraft};
 use crate::projects::git_diff_for_agent;
 use crate::queue::{claim_agent_run, finish_agent_run, review_snapshot_for_item, AgentRunContext};
-use crate::security::{contains_high_confidence_secret, value_touches_sensitive_path};
+use crate::security::{contains_high_confidence_secret, read_stays_in_project, value_touches_sensitive_path};
 use crate::state::AppState;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -339,6 +339,7 @@ async fn request_permission(
     run_id: &str,
     item_id: &str,
     read_only: bool,
+    project_root: &std::path::Path,
     blocked_write: &AtomicBool,
     request: RequestPermissionRequest,
     responder: agent_client_protocol::v1::Responder<RequestPermissionResponse>,
@@ -420,7 +421,11 @@ async fn request_permission(
         .await;
     }
 
-    let auto_allow = is_safe_read(&raw_kind)
+    let auto_allow = match normalize_tool_kind(&raw_kind).as_str() {
+        "think" => true,
+        kind @ ("read" | "search") => read_stays_in_project(fields, project_root, kind == "search"),
+        _ => false,
+    }
         .then(|| request.options.iter().find(|option| option_is_allow_once(&option.kind)))
         .flatten();
     if let Some(option) = auto_allow {
@@ -681,6 +686,7 @@ async fn execute_provider_run(
     let callback_run_id = run_id.clone();
     let callback_item_id = item_id.clone();
     let read_only = context.read_only;
+    let project_root = std::path::PathBuf::from(&context.project_path);
     let blocked = blocked_write.clone();
     let output_bytes = Arc::new(AsyncMutex::new(0usize));
     let response_text = Arc::new(AsyncMutex::new(String::new()));
@@ -713,6 +719,7 @@ async fn execute_provider_run(
                 let run_id = callback_run_id.clone();
                 let item_id = callback_item_id.clone();
                 let blocked = blocked.clone();
+                let project_root = project_root.clone();
                 let permission_count_guard = PermissionTaskCountGuard(permission_count);
                 _connection.spawn(async move {
                     let _permission_count_guard = permission_count_guard;
@@ -721,6 +728,7 @@ async fn execute_provider_run(
                         &run_id,
                         &item_id,
                         read_only,
+                        &project_root,
                         &blocked,
                         request,
                         responder,
